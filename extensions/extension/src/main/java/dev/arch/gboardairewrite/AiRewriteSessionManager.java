@@ -271,7 +271,7 @@ public final class AiRewriteSessionManager {
 
     /**
      * Dispatches Send or Enter to the active editor after a successful rewrite replacement.
-     * Should run on the main thread when the editor still matches {@code snapshot}.
+     * Should run on the main thread while the same target package/editor remains active.
      */
     public static boolean dispatchAutoSend(TextSnapshot snapshot, String autoSendMode) {
         if (Looper.myLooper() != Looper.getMainLooper() || snapshot == null) {
@@ -284,18 +284,36 @@ public final class AiRewriteSessionManager {
         final InputMethodService service;
         synchronized (LOCK) {
             service = serviceRef.get();
-            if (service == null
-                    || snapshot.generation != sessionGeneration
-                    || service.getCurrentInputConnection() != snapshot.connection) {
-                return false;
-            }
         }
-        InputConnection ic = snapshot.connection;
-        EditorInfo info = service.getCurrentInputEditorInfo();
-        if (info == null) {
-            info = snapshot.editorInfo;
+        if (service == null) {
+            Log.w(TAG, "dispatchAutoSend aborted: InputMethodService unavailable");
+            return false;
         }
-        return performAutoSendOnConnection(ic, info, mode);
+        InputConnection liveIc = service.getCurrentInputConnection();
+        if (liveIc == null) {
+            liveIc = snapshot.connection;
+        }
+        if (liveIc == null) {
+            Log.w(TAG, "dispatchAutoSend aborted: no active InputConnection");
+            return false;
+        }
+        EditorInfo liveInfo = service.getCurrentInputEditorInfo();
+        EditorInfo info = liveInfo != null ? liveInfo : snapshot.editorInfo;
+        if (!sameTargetPackage(snapshot.editorInfo, info) || !isRewriteAvailableForEditor(info)) {
+            Log.w(TAG, "dispatchAutoSend aborted: editor changed or restricted");
+            return false;
+        }
+        return performAutoSendOnConnection(liveIc, info, mode);
+    }
+
+    private static boolean sameTargetPackage(EditorInfo before, EditorInfo after) {
+        if (before == null || after == null) {
+            return true;
+        }
+        if (before.packageName == null || after.packageName == null) {
+            return true;
+        }
+        return before.packageName.equals(after.packageName);
     }
 
     static boolean performAutoSendOnConnection(
@@ -307,31 +325,47 @@ public final class AiRewriteSessionManager {
         if (PromptConfigStore.AUTO_SEND_OFF.equals(normMode)) {
             return false;
         }
+        int opts = info != null ? info.imeOptions : 0;
+        int maskedAction = opts & EditorInfo.IME_MASK_ACTION;
+        boolean noEnterAction = (opts & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
+
         if (PromptConfigStore.AUTO_SEND_ENTER.equals(normMode)) {
-            return sendEnterKey(ic);
+            boolean sent = sendEnterKey(ic);
+            Log.i(TAG, "autoSend(enter): imeOptions=0x" + Integer.toHexString(opts)
+                    + " enterHandled=" + sent);
+            return sent;
         }
 
-        int imeAction = supportedImeAction(info);
+        // Direct IME action: multi-line chat boxes (e.g. Signal, Instagram) routinely set
+        // IME_FLAG_NO_ENTER_ACTION so Enter stays newline visually, while onEditorAction still
+        // handles performEditorAction(IME_ACTION_SEND). Always attempt IME action directly.
+        int actionToTry = supportedImeAction(info);
+        if (actionToTry == 0) {
+            actionToTry = EditorInfo.IME_ACTION_SEND;
+        }
+        boolean handled = ic.performEditorAction(actionToTry);
+        Log.i(TAG, "autoSend(" + normMode + "): imeOptions=0x" + Integer.toHexString(opts)
+                + " maskedAction=" + maskedAction
+                + " noEnterFlag=" + noEnterAction
+                + " triedAction=" + actionToTry
+                + " performEditorActionResult=" + handled);
+
         if (PromptConfigStore.AUTO_SEND_IME_ACTION.equals(normMode)) {
-            return imeAction != 0 && ic.performEditorAction(imeAction);
+            return handled;
         }
-
-        // AUTO_SEND_SMART: try explicit IME action (e.g. IME_ACTION_SEND), else fallback to Enter.
-        if (imeAction != 0 && ic.performEditorAction(imeAction)) {
+        if (handled) {
             return true;
         }
-        return sendEnterKey(ic);
+        boolean enterHandled = sendEnterKey(ic);
+        Log.i(TAG, "autoSend(smart) fallback KEYCODE_ENTER handled=" + enterHandled);
+        return enterHandled;
     }
 
     static int supportedImeAction(EditorInfo info) {
         if (info == null) {
             return 0;
         }
-        int opts = info.imeOptions;
-        if ((opts & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0) {
-            return 0;
-        }
-        int action = opts & EditorInfo.IME_MASK_ACTION;
+        int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
         if (action == EditorInfo.IME_ACTION_SEND
                 || action == EditorInfo.IME_ACTION_SEARCH
                 || action == EditorInfo.IME_ACTION_GO

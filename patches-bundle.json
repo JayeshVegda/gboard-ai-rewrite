@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-21T13:28:00",
-  "description": "v1.0.2: Fixed ✨ button visibility in English-only headers, fixed Rambler saved prompt sync & added stronger British rephrasing, added Material You Settings Hub (accessible inside GboardWu Patches & Rambler Enhancements) with master button toggle & Auto-Send toggles.",
-  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.2/patches-1.0.2.mpp",
+  "created_at": "2026-12-21T13:33:00",
+  "description": "v1.0.3: Fixed Auto-Send on multi-line chat boxes (Signal/Instagram) where IME_FLAG_NO_ENTER_ACTION is set, keeps live InputConnection across TextWatcher restarts, and logs performEditorAction + imeOptions diagnostics; includes all v1.0.2 English header & Material You UI improvements.",
+  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.3/patches-1.0.3.mpp",
   "signature_download_url": "",
-  "version": "1.0.2"
+  "version": "1.0.3"
 }

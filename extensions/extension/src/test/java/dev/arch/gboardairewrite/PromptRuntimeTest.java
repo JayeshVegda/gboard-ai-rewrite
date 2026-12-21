@@ -159,13 +159,25 @@ public class PromptRuntimeTest {
         assertEquals(List.of(EditorInfo.IME_ACTION_SEND), editorActions);
         assertTrue(keyEvents.isEmpty());
 
+        // Multi-line chat boxes (e.g. Signal/Instagram) set IME_FLAG_NO_ENTER_ACTION automatically;
+        // IME_ACTION_SEND must still be invoked directly instead of skipped.
         editorActions.clear();
-        EditorInfo noEnterInfo = new EditorInfo();
-        noEnterInfo.imeOptions = EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_ENTER_ACTION;
-        assertFalse(AiRewriteSessionManager.performAutoSendOnConnection(
-                ic, noEnterInfo, PromptConfigStore.AUTO_SEND_IME_ACTION));
+        EditorInfo noEnterSendInfo = new EditorInfo();
+        noEnterSendInfo.imeOptions = EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_ENTER_ACTION;
         assertTrue(AiRewriteSessionManager.performAutoSendOnConnection(
-                ic, noEnterInfo, PromptConfigStore.AUTO_SEND_SMART));
+                ic, noEnterSendInfo, PromptConfigStore.AUTO_SEND_IME_ACTION));
+        assertEquals(List.of(EditorInfo.IME_ACTION_SEND), editorActions);
+        assertTrue(keyEvents.isEmpty());
+
+        // When performEditorAction returns false (e.g. unsupported action or unhandled field),
+        // AUTO_SEND_IME_ACTION returns false and AUTO_SEND_SMART falls back to KEYCODE_ENTER.
+        editorActions.clear();
+        EditorInfo doneInfo = new EditorInfo();
+        doneInfo.imeOptions = EditorInfo.IME_ACTION_DONE;
+        assertFalse(AiRewriteSessionManager.performAutoSendOnConnection(
+                ic, doneInfo, PromptConfigStore.AUTO_SEND_IME_ACTION));
+        assertTrue(AiRewriteSessionManager.performAutoSendOnConnection(
+                ic, doneInfo, PromptConfigStore.AUTO_SEND_SMART));
         assertEquals(List.of(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_ENTER), keyEvents);
     }
 
