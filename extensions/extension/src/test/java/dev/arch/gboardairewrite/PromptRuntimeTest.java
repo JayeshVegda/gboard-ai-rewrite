@@ -223,4 +223,72 @@ public class PromptRuntimeTest {
         AiRewriteSessionManager.clearActiveRequest(capture.snapshot.requestId);
         assertFalse(AiRewriteSessionManager.isSnapshotStillValid(capture.snapshot));
     }
+
+    /** Simulates Gboard 18.8.3's obfuscated ConstraintLayout$LayoutParams (`bit`) fields. */
+    public static final class FakeBitLayoutParams extends android.view.ViewGroup.MarginLayoutParams {
+        public int D = 0;
+        public int N = 0;
+        public int O = 0;
+        public int P = 0;
+        public int Q = 0;
+        public int R = 0;
+        public int S = 0;
+        public int T = 0;
+        public int U = 0;
+        public int i = -1; // topToTop
+        public int l = -1; // bottomToBottom
+        public int s = -1; // startToStart
+        public int t = -1; // startToEnd
+        public int u = -1; // endToStart
+        public int v = -1; // endToEnd
+
+        public FakeBitLayoutParams() {
+            super(-2, -1);
+        }
+    }
+
+    @Test
+    public void constraintDifferentialIsolationNeverCorruptsTopBottomOrDefaults() {
+        final int powerId = 1001;
+        final int endExtraId = 1002;
+        final int startExtraId = 1003;
+        final int buttonId = 2001;
+
+        FakeBitLayoutParams powerLp = new FakeBitLayoutParams();
+        powerLp.i = 0;
+        powerLp.l = 0;
+        powerLp.v = 0;
+
+        FakeBitLayoutParams centerLp = new FakeBitLayoutParams();
+        centerLp.i = 0;
+        centerLp.l = 0;
+        centerLp.t = startExtraId;
+        centerLp.u = endExtraId;
+
+        FakeBitLayoutParams buttonLp = new FakeBitLayoutParams();
+        buttonLp.i = powerLp.i;
+        buttonLp.l = powerLp.l;
+        buttonLp.v = powerLp.v;
+
+        var endToStartField = OneTapRewriteButtonController.findIntFieldMatching(centerLp, endExtraId);
+        assertNotNull(endToStartField);
+        assertEquals("u", endToStartField.getName());
+
+        var endToEndField = OneTapRewriteButtonController.findDifferentialZeroConstraintField(powerLp, centerLp);
+        assertNotNull(endToEndField);
+        assertEquals("v", endToEndField.getName());
+
+        assertTrue(OneTapRewriteButtonController.configureConstraintButtonLayoutParams(
+                buttonLp, centerLp, endToStartField, endToEndField, powerId, buttonId));
+
+        assertEquals(powerId, buttonLp.u);
+        assertEquals(-1, buttonLp.v);
+        assertEquals(buttonId, centerLp.u);
+        // Critical invariants that broke v1.0.2/v1.0.3 when wiped:
+        assertEquals(0, buttonLp.i);
+        assertEquals(0, buttonLp.l);
+        assertEquals(0, buttonLp.P);
+        assertEquals(0, buttonLp.Q);
+        assertEquals(0, buttonLp.D);
+    }
 }

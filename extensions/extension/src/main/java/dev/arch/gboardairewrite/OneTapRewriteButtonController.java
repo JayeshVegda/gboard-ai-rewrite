@@ -74,7 +74,6 @@ public final class OneTapRewriteButtonController {
     private static volatile int cachedHeaderHolderId;
     private static volatile int cachedPowerKeyId;
     private static volatile int cachedEndExtraKeyId;
-    private static volatile int generatedButtonId;
 
     private OneTapRewriteButtonController() {
     }
@@ -211,7 +210,17 @@ public final class OneTapRewriteButtonController {
                 FrameLayout btn = activeButton.get();
                 View power = activePowerKey.get();
                 if (btn != null && btn.isAttachedToWindow() && power != null) {
-                    syncButtonVisibilityWithPowerKey(btn, power);
+                    boolean enabled = PromptConfigStore.isButtonEnabled(btn.getContext());
+                    boolean shouldShow = enabled && power.getVisibility() == View.VISIBLE;
+                    if (shouldShow) {
+                        if (btn.getAlpha() < 0.99f) {
+                            btn.animate().cancel();
+                            btn.setAlpha(1.0f);
+                        }
+                        if (btn.getVisibility() != View.VISIBLE) {
+                            MAIN_HANDLER.post(() -> syncButtonVisibilityWithPowerKey(btn, power));
+                        }
+                    }
                 }
             }
             return true;
@@ -279,8 +288,8 @@ public final class OneTapRewriteButtonController {
                 mountedAny = true;
             } else {
                 button = buildButton(service);
-                boolean mounted = mountIntoConstraintHeader(container, powerKey, endExtraKeyId, button)
-                        || mountIntoLinearStripHeader(container, powerKey, button);
+                boolean mounted = mountIntoLinearStripHeader(container, powerKey, endExtraKeyId, button)
+                        || mountIntoConstraintHeader(container, powerKey, endExtraKeyId, button);
                 if (!mounted) {
                     continue;
                 }
@@ -350,18 +359,21 @@ public final class OneTapRewriteButtonController {
     }
 
     private static boolean mountIntoLinearStripHeader(
-            ViewGroup container, View powerKey, FrameLayout button) {
+            ViewGroup container, View powerKey, int endExtraKeyId, FrameLayout button) {
         int powerId = powerKey.getId();
         for (int i = 0; i < container.getChildCount(); i++) {
             View child = container.getChildAt(i);
             if (child instanceof LinearLayout strip
                     && strip.getOrientation() == LinearLayout.HORIZONTAL
-                    && hasConstraintToTarget(strip.getLayoutParams(), powerId)) {
+                    && ((endExtraKeyId != 0 && hasConstraintToTarget(strip.getLayoutParams(), endExtraKeyId))
+                            || hasConstraintToTarget(strip.getLayoutParams(), powerId))) {
                 int size = resolveTouchSizePx(strip.getContext(), powerKey);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                         size, ViewGroup.LayoutParams.MATCH_PARENT);
                 lp.gravity = Gravity.CENTER_VERTICAL;
                 strip.addView(button, lp);
+                Log.i(TAG, "Mounted button into LinearLayout header strip (id="
+                        + strip.getId() + ", size=" + size + ")");
                 return true;
             }
         }
@@ -372,7 +384,6 @@ public final class OneTapRewriteButtonController {
             ViewGroup container, View powerKey, int endExtraKeyId, FrameLayout button) {
         int powerId = powerKey.getId();
         View endExtraKey = endExtraKeyId != 0 ? container.findViewById(endExtraKeyId) : null;
-        int targetEndAnchorId = endExtraKey != null ? endExtraKeyId : powerId;
 
         View centerStrip = findCenterStripView(container, powerId, endExtraKeyId);
         if (centerStrip == null || centerStrip instanceof LinearLayout) {
@@ -380,18 +391,28 @@ public final class OneTapRewriteButtonController {
         }
 
         ViewGroup.LayoutParams centerLp = centerStrip.getLayoutParams();
-        Field endToStartField = findIntFieldMatching(centerLp, targetEndAnchorId);
-        if (endToStartField == null && endExtraKey != null) {
-            targetEndAnchorId = powerId;
+        Field endToStartField = endExtraKey != null
+                ? findIntFieldMatching(centerLp, endExtraKeyId)
+                : null;
+        if (endToStartField == null) {
             endToStartField = findIntFieldMatching(centerLp, powerId);
         }
         if (endToStartField == null) {
             return false;
         }
 
-        // Always clone powerKey's LayoutParams (never endExtraKey's, which may reference a Guideline
-        // with constrainedWidth=true and collapse the button to 0px in English-only headers).
-        ViewGroup.LayoutParams buttonLp = cloneLayoutParams(powerKey.getLayoutParams());
+        int targetEndAnchorId = (endExtraKey != null && endExtraKey.getVisibility() == View.VISIBLE)
+                ? endExtraKeyId
+                : powerId;
+
+        ViewGroup.LayoutParams powerLp = powerKey.getLayoutParams();
+        Field endToEndField = findDifferentialZeroConstraintField(powerLp, centerLp);
+        if (endToEndField == null) {
+            Log.w(TAG, "Unable to isolate endToEnd constraint field; skipping constraint mount");
+            return false;
+        }
+
+        ViewGroup.LayoutParams buttonLp = cloneLayoutParams(powerLp);
         if (buttonLp == null) {
             return false;
         }
@@ -399,30 +420,71 @@ public final class OneTapRewriteButtonController {
         buttonLp.width = resolveTouchSizePx(container.getContext(), powerKey);
         buttonLp.height = ViewGroup.LayoutParams.MATCH_PARENT;
 
-        try {
-            Field btnEndToStart = buttonLp.getClass().getField(endToStartField.getName());
-            btnEndToStart.setAccessible(true);
-            btnEndToStart.setInt(buttonLp, targetEndAnchorId);
-            clearMatchingConstraintField(buttonLp, 0, endToStartField.getName());
-        } catch (Throwable err) {
-            Log.w(TAG, "Unable to configure constraint LP from powerKey", err);
-            return false;
-        }
-
-        try {
-            endToStartField.setInt(centerLp, button.getId());
-        } catch (Throwable err) {
-            Log.w(TAG, "Failed updating center strip constraint", err);
+        if (!configureConstraintButtonLayoutParams(
+                buttonLp, centerLp, endToStartField, endToEndField, targetEndAnchorId, button.getId())) {
             return false;
         }
 
         container.addView(button, buttonLp);
         centerStrip.setLayoutParams(centerLp);
         container.requestLayout();
+        Log.i(TAG, "Mounted button into ConstraintLayout header (center="
+                + centerStrip.getClass().getSimpleName()
+                + ", endAnchor=" + (targetEndAnchorId == powerId ? "power" : "endExtra")
+                + ", endToStart=" + endToStartField.getName()
+                + ", endToEnd=" + endToEndField.getName() + ")");
         return true;
     }
 
+    static boolean configureConstraintButtonLayoutParams(
+            ViewGroup.LayoutParams buttonLp,
+            ViewGroup.LayoutParams centerLp,
+            Field endToStartField,
+            Field endToEndField,
+            int targetEndAnchorId,
+            int buttonId) {
+        if (buttonLp == null || centerLp == null || endToStartField == null || endToEndField == null) {
+            return false;
+        }
+        try {
+            Field btnEndToStart = buttonLp.getClass().getField(endToStartField.getName());
+            Field btnEndToEnd = buttonLp.getClass().getField(endToEndField.getName());
+            btnEndToStart.setAccessible(true);
+            btnEndToEnd.setAccessible(true);
+            btnEndToStart.setInt(buttonLp, targetEndAnchorId);
+            btnEndToEnd.setInt(buttonLp, -1);
+
+            endToStartField.setAccessible(true);
+            endToStartField.setInt(centerLp, buttonId);
+            return true;
+        } catch (Throwable err) {
+            Log.w(TAG, "Failed applying constraint LP fields", err);
+            return false;
+        }
+    }
+
+    static Field findDifferentialZeroConstraintField(
+            ViewGroup.LayoutParams powerLp, ViewGroup.LayoutParams centerLp) {
+        if (powerLp == null || centerLp == null || powerLp.getClass() != centerLp.getClass()) {
+            return null;
+        }
+        for (Field f : powerLp.getClass().getFields()) {
+            if (f.getType() != int.class) {
+                continue;
+            }
+            try {
+                if (f.getInt(powerLp) == 0 && f.getInt(centerLp) == -1) {
+                    return f;
+                }
+            } catch (Throwable ignored) {
+                // Skip unreadable field.
+            }
+        }
+        return null;
+    }
+
     private static View findCenterStripView(ViewGroup container, int powerId, int endExtraKeyId) {
+        View fallbackDivider = null;
         for (int i = 0; i < container.getChildCount(); i++) {
             View child = container.getChildAt(i);
             int id = child.getId();
@@ -433,19 +495,29 @@ public final class OneTapRewriteButtonController {
             if (lp == null) {
                 continue;
             }
-            if ((endExtraKeyId != 0 && hasConstraintToTarget(lp, endExtraKeyId))
-                    || hasConstraintToTarget(lp, powerId)) {
-                return child;
+            boolean anchoredToHeaderEnd = (endExtraKeyId != 0 && hasConstraintToTarget(lp, endExtraKeyId))
+                    || hasConstraintToTarget(lp, powerId);
+            if (!anchoredToHeaderEnd) {
+                continue;
             }
+            if (child.getClass() == FrameLayout.class) {
+                // Plain FrameLayout in 0x7f0e0025 is only the candidate divider overlay; prefer
+                // ManagedFrameLayout / LinearLayout center strip first.
+                if (fallbackDivider == null) {
+                    fallbackDivider = child;
+                }
+                continue;
+            }
+            return child;
         }
-        return null;
+        return fallbackDivider;
     }
 
     private static boolean hasConstraintToTarget(ViewGroup.LayoutParams lp, int targetId) {
         return targetId > 0 && findIntFieldMatching(lp, targetId) != null;
     }
 
-    private static Field findIntFieldMatching(ViewGroup.LayoutParams lp, int value) {
+    static Field findIntFieldMatching(ViewGroup.LayoutParams lp, int value) {
         if (lp == null) {
             return null;
         }
@@ -462,30 +534,6 @@ public final class OneTapRewriteButtonController {
             }
         }
         return null;
-    }
-
-    private static void clearMatchingConstraintField(
-            ViewGroup.LayoutParams lp, int currentVal, String keepName) {
-        // powerKey has topToTop=0, bottomToBottom=0, and endToEnd=0 (declared after top/bottom in
-        // ConstraintLayout$LayoutParams). Clearing the 3rd+ 0 field detaches endToEnd without
-        // disturbing topToTop or bottomToBottom.
-        Field[] fields = lp.getClass().getFields();
-        int zeroMatchesSeen = 0;
-        for (Field f : fields) {
-            if (f.getType() != int.class || f.getName().equals(keepName)) {
-                continue;
-            }
-            try {
-                if (f.getInt(lp) == currentVal) {
-                    zeroMatchesSeen++;
-                    if (zeroMatchesSeen >= 3) {
-                        f.setInt(lp, -1);
-                    }
-                }
-            } catch (Throwable ignored) {
-                // Skip.
-            }
-        }
     }
 
     private static ViewGroup.LayoutParams cloneLayoutParams(ViewGroup.LayoutParams source) {
@@ -515,10 +563,7 @@ public final class OneTapRewriteButtonController {
 
     private static FrameLayout buildButton(Context context) {
         FrameLayout btn = new FrameLayout(context);
-        if (generatedButtonId == 0) {
-            generatedButtonId = View.generateViewId();
-        }
-        btn.setId(generatedButtonId);
+        btn.setId(View.generateViewId());
         btn.setTag(BUTTON_TAG);
         btn.setClickable(true);
         btn.setFocusable(true);
