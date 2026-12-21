@@ -16,7 +16,16 @@ fi
 
 MORPHE_JAR="$TOOLS_DIR/morphe-desktop-2.8.0-all.jar"
 STOCK_APK="${STOCK_APK:-$TOOLS_DIR/Gboard-18.8.3-stock.apkm}"
-KEYSTORE_PATH="${MORPHE_KEYSTORE:-$TOOLS_DIR/morphe.bks}"
+KEYSTORE_PATH="${MORPHE_KEYSTORE:-}"
+if [[ -z "$KEYSTORE_PATH" ]]; then
+    for candidate in "$TOOLS_DIR/morphe.bks" "$TOOLS_DIR/morphe.keystore" "$TOOLS_DIR/keystore.bks"; do
+        if [[ -f "$candidate" ]]; then
+            KEYSTORE_PATH="$candidate"
+            break
+        fi
+    done
+fi
+KEYSTORE_PATH="${KEYSTORE_PATH:-$TOOLS_DIR/morphe.bks}"
 KEYSTORE_ALIAS="${MORPHE_KEYSTORE_ALIAS:-Morphe}"
 KEYSTORE_PASS="${MORPHE_KEYSTORE_PASS:-}"
 OUT_APK="$TOOLS_DIR/Gboard-patched-latest.apk"
@@ -62,10 +71,10 @@ if [[ ! -f "$STOCK_APK" ]]; then
 fi
 
 if [[ "$FETCH_UPSTREAM" -eq 1 ]]; then
-    echo "==> Checking latest Gboard-patches & Rambler Enhancements releases..."
+    echo "==> Checking latest Gboard-patches & Rambler Enhancements releases (including prereleases)..."
     rm -f "$TOOLS_DIR"/patches-*.mpp
-    gh release download -R jasonwu1994/Gboard-patches -p "*.mpp" -D "$TOOLS_DIR" --clobber
-    # Rambler v3.1.0-dev.1 or latest pre-release/release: fall back to latest tag if stable lacks fixes
+    GWU_TAG="$(gh release list -R jasonwu1994/Gboard-patches --limit 1 --json tagName --jq '.[0].tagName')"
+    gh release download "$GWU_TAG" -R jasonwu1994/Gboard-patches -p "*.mpp" -D "$TOOLS_DIR" --clobber
     RAMBLER_TAG="$(gh release list -R abotmaker/gboard-rambler-enhancements --limit 1 --json tagName --jq '.[0].tagName')"
     gh release download "$RAMBLER_TAG" -R abotmaker/gboard-rambler-enhancements -p "*.mpp" -D "$TOOLS_DIR" --clobber
 fi
