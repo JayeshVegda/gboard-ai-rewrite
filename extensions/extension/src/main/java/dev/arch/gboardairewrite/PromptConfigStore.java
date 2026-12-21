@@ -34,10 +34,17 @@ public final class PromptConfigStore {
     public static final String PREF_KEY_LAST_ACTIVE_SEND_MODE = "pref_rewrite_last_active_send_mode";
     public static final String PREF_KEY_AUTO_SEND_DELAY_MS = "pref_rewrite_auto_send_delay_ms";
     public static final String PREF_KEY_TRANSLATE_LANGUAGE = "pref_rewrite_translate_language";
+    public static final String PREF_KEY_SHOW_QUICK_PRESETS = "pref_rewrite_show_quick_presets";
+    public static final String PREF_KEY_PRESET_AUTO_SEND = "pref_rewrite_preset_auto_send";
+    public static final String PREF_KEY_HAPTIC_FEEDBACK = "pref_rewrite_haptic_feedback";
+    public static final String PREF_KEY_TTS_SPEED_PERCENT = "pref_rewrite_tts_speed_percent";
 
     public static final int AUTO_SEND_DELAY_INSTANT = 0;
-    public static final int AUTO_SEND_DELAY_SHORT = 1500;
-    public static final int AUTO_SEND_DELAY_LONG = 2500;
+    public static final int AUTO_SEND_DELAY_DEFAULT = 3000;
+    public static final int AUTO_SEND_DELAY_MAX_MS = 15000;
+    public static final int DEFAULT_TTS_SPEED_PERCENT = 165;
+    public static final int MIN_TTS_SPEED_PERCENT = 100;
+    public static final int MAX_TTS_SPEED_PERCENT = 220;
 
     public static final String DEFAULT_TRANSLATE_LANGUAGE = "Spanish";
     public static final String[] TRANSLATE_LANGUAGES = {
@@ -435,10 +442,10 @@ public final class PromptConfigStore {
     public static int readAutoSendDelayMs(Context context) {
         SharedPreferences prefs = ownPrefs(context);
         if (prefs == null) {
-            return AUTO_SEND_DELAY_SHORT;
+            return AUTO_SEND_DELAY_DEFAULT;
         }
         return normalizeAutoSendDelayMs(
-                prefs.getInt(PREF_KEY_AUTO_SEND_DELAY_MS, AUTO_SEND_DELAY_SHORT));
+                prefs.getInt(PREF_KEY_AUTO_SEND_DELAY_MS, AUTO_SEND_DELAY_DEFAULT));
     }
 
     public static boolean writeAutoSendDelayMs(Context context, int delayMs) {
@@ -450,10 +457,8 @@ public final class PromptConfigStore {
         if (delayMs <= 0) {
             return AUTO_SEND_DELAY_INSTANT;
         }
-        if (delayMs >= 2000) {
-            return AUTO_SEND_DELAY_LONG;
-        }
-        return AUTO_SEND_DELAY_SHORT;
+        int clamped = Math.min(delayMs, AUTO_SEND_DELAY_MAX_MS);
+        return Math.round(clamped / 100.0f) * 100;
     }
 
     public static String autoSendDelayLabel(int delayMs) {
@@ -461,10 +466,65 @@ public final class PromptConfigStore {
         if (norm == AUTO_SEND_DELAY_INSTANT) {
             return "Instant (0s)";
         }
-        if (norm == AUTO_SEND_DELAY_LONG) {
-            return "2.5s safety delay";
+        if (norm % 1000 == 0) {
+            return (norm / 1000) + "s safety delay";
         }
-        return "1.5s safety delay";
+        return String.format(Locale.US, "%.1fs safety delay", norm / 1000.0);
+    }
+
+    public static boolean isQuickPresetsEnabled(Context context) {
+        SharedPreferences prefs = ownPrefs(context);
+        return prefs == null || prefs.getBoolean(PREF_KEY_SHOW_QUICK_PRESETS, true);
+    }
+
+    public static boolean setQuickPresetsEnabled(Context context, boolean enabled) {
+        return commitOwnPref(context, e -> e.putBoolean(PREF_KEY_SHOW_QUICK_PRESETS, enabled));
+    }
+
+    public static boolean isPresetAutoSendEnabled(Context context) {
+        SharedPreferences prefs = ownPrefs(context);
+        return prefs == null || prefs.getBoolean(PREF_KEY_PRESET_AUTO_SEND, true);
+    }
+
+    public static boolean setPresetAutoSendEnabled(Context context, boolean enabled) {
+        return commitOwnPref(context, e -> e.putBoolean(PREF_KEY_PRESET_AUTO_SEND, enabled));
+    }
+
+    public static boolean isHapticFeedbackEnabled(Context context) {
+        SharedPreferences prefs = ownPrefs(context);
+        return prefs == null || prefs.getBoolean(PREF_KEY_HAPTIC_FEEDBACK, true);
+    }
+
+    public static boolean setHapticFeedbackEnabled(Context context, boolean enabled) {
+        return commitOwnPref(context, e -> e.putBoolean(PREF_KEY_HAPTIC_FEEDBACK, enabled));
+    }
+
+    public static int readTtsSpeedPercent(Context context) {
+        SharedPreferences prefs = ownPrefs(context);
+        if (prefs == null) {
+            return DEFAULT_TTS_SPEED_PERCENT;
+        }
+        return normalizeTtsSpeedPercent(
+                prefs.getInt(PREF_KEY_TTS_SPEED_PERCENT, DEFAULT_TTS_SPEED_PERCENT));
+    }
+
+    public static boolean writeTtsSpeedPercent(Context context, int percent) {
+        int normalized = normalizeTtsSpeedPercent(percent);
+        return commitOwnPref(context, e -> e.putInt(PREF_KEY_TTS_SPEED_PERCENT, normalized));
+    }
+
+    public static int normalizeTtsSpeedPercent(int percent) {
+        if (percent < MIN_TTS_SPEED_PERCENT) {
+            return MIN_TTS_SPEED_PERCENT;
+        }
+        if (percent > MAX_TTS_SPEED_PERCENT) {
+            return MAX_TTS_SPEED_PERCENT;
+        }
+        return Math.round(percent / 5.0f) * 5;
+    }
+
+    public static float readTtsSpeechRate(Context context) {
+        return readTtsSpeedPercent(context) / 100.0f;
     }
 
     public static String readTranslateLanguage(Context context) {

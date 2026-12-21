@@ -163,14 +163,15 @@ public final class RamblerTtsAudioSynthesizer {
         final Context appContext = context.getApplicationContext() != null
                 ? context.getApplicationContext()
                 : context;
+        final float speechRate = PromptConfigStore.readTtsSpeechRate(appContext);
         final Set<String> toWarm = new LinkedHashSet<>();
         for (String instr : instructions) {
             if (instr == null || instr.trim().isEmpty()) {
                 continue;
             }
             String spoken = buildSpokenCommand(instr);
-            if (!isCached(appContext, spoken)) {
-                String key = cacheKeyForPhrase(spoken);
+            if (!isCached(appContext, speechRate, spoken)) {
+                String key = cacheKeyForPhrase(speechRate, spoken);
                 if (QUEUED_PREWARM_KEYS.add(key)) {
                     toWarm.add(spoken);
                 }
@@ -181,7 +182,7 @@ public final class RamblerTtsAudioSynthesizer {
         }
         PREWARM_EXECUTOR.execute(() -> {
             for (String spoken : toWarm) {
-                String key = cacheKeyForPhrase(spoken);
+                String key = cacheKeyForPhrase(speechRate, spoken);
                 try {
                     synthesize16kMonoPcm(appContext, spoken);
                 } catch (Throwable ignored) {
@@ -194,6 +195,10 @@ public final class RamblerTtsAudioSynthesizer {
     }
 
     static boolean isCached(Context context, String spokenPhrase) {
+        return isCached(context, PromptConfigStore.readTtsSpeechRate(context), spokenPhrase);
+    }
+
+    static boolean isCached(Context context, float speechRate, String spokenPhrase) {
         if (context == null || spokenPhrase == null) {
             return false;
         }
@@ -202,12 +207,40 @@ public final class RamblerTtsAudioSynthesizer {
             return false;
         }
         File cacheDir = new File(context.getCacheDir(), CACHE_DIR_NAME);
-        File pcmFile = new File(cacheDir, cacheKeyForPhrase(phrase) + ".pcm");
+        File pcmFile = new File(cacheDir, cacheKeyForPhrase(speechRate, phrase) + ".pcm");
         return pcmFile.isFile() && pcmFile.length() >= 6400;
     }
 
-    private static String cacheKeyForPhrase(String phrase) {
-        return sha256Hex("v2|" + SPEECH_RATE + "|" + phrase);
+    public static int countCachedFiles(Context context) {
+        if (context == null) {
+            return 0;
+        }
+        File cacheDir = new File(context.getCacheDir(), CACHE_DIR_NAME);
+        File[] files = cacheDir.listFiles((dir, name) -> name.endsWith(".pcm"));
+        return files == null ? 0 : files.length;
+    }
+
+    public static int clearCache(Context context) {
+        if (context == null) {
+            return 0;
+        }
+        File cacheDir = new File(context.getCacheDir(), CACHE_DIR_NAME);
+        File[] files = cacheDir.listFiles((dir, name) -> name.endsWith(".pcm"));
+        if (files == null) {
+            return 0;
+        }
+        int deleted = 0;
+        for (File f : files) {
+            if (f.delete()) {
+                deleted++;
+            }
+        }
+        QUEUED_PREWARM_KEYS.clear();
+        return deleted;
+    }
+
+    private static String cacheKeyForPhrase(float speechRate, String phrase) {
+        return sha256Hex(String.format(Locale.US, "v2|%.2f|%s", speechRate, phrase));
     }
 
     /**
@@ -229,14 +262,15 @@ public final class RamblerTtsAudioSynthesizer {
             throw new IOException("Failed creating TTS cache directory");
         }
 
-        String key = cacheKeyForPhrase(phrase);
+        final float speechRate = PromptConfigStore.readTtsSpeechRate(context);
+        String key = cacheKeyForPhrase(speechRate, phrase);
         File pcmFile = new File(cacheDir, key + ".pcm");
         byte[] cached = readExistingPcm(pcmFile);
         if (cached != null && cached.length >= 6400) {
             return cached;
         }
 
-        TextToSpeech tts = ensureTtsReady(context);
+        TextToSpeech tts = ensureTtsReady(context, speechRate);
         File tempWav = File.createTempFile("tts_" + key.substring(0, 8) + "_", ".wav", cacheDir);
         try {
             String utteranceId = "ai_rw_" + UUID.randomUUID();
@@ -246,6 +280,7 @@ public final class RamblerTtsAudioSynthesizer {
             Bundle params = new Bundle();
             int rc;
             synchronized (TTS_LOCK) {
+                configureTts(tts, speechRate);
                 rc = tts.synthesizeToFile(phrase, params, tempWav, utteranceId);
             }
             if (rc != TextToSpeech.SUCCESS) {
@@ -398,7 +433,7 @@ public final class RamblerTtsAudioSynthesizer {
         return dst;
     }
 
-    private static TextToSpeech ensureTtsReady(Context context) throws IOException {
+    private static TextToSpeech ensureTtsReady(Context context, float speechRate) throws IOException {
         CompletableFuture<Boolean> initFuture;
         synchronized (TTS_LOCK) {
             if (cachedTts != null && ttsReady) {
@@ -455,7 +490,7 @@ public final class RamblerTtsAudioSynthesizer {
                             if (ok) {
                                 synchronized (TTS_LOCK) {
                                     if (cachedTts != null) {
-                                        configureTts(cachedTts);
+                                        configureTts(cachedTts, speechRate);
                                     }
                                 }
                             }
@@ -503,19 +538,19 @@ public final class RamblerTtsAudioSynthesizer {
             if (cachedTts == null || !ttsReady) {
                 throw new IOException("Android TextToSpeech unavailable");
             }
-            configureTts(cachedTts);
+            configureTts(cachedTts, speechRate);
             return cachedTts;
         }
     }
 
-    private static void configureTts(TextToSpeech tts) {
+    private static void configureTts(TextToSpeech tts, float speechRate) {
         try {
             int langResult = tts.setLanguage(Locale.US);
             if (langResult == TextToSpeech.LANG_MISSING_DATA
                     || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
                 tts.setLanguage(Locale.ENGLISH);
             }
-            tts.setSpeechRate(SPEECH_RATE);
+            tts.setSpeechRate(speechRate > 0f ? speechRate : SPEECH_RATE);
             tts.setPitch(1.0f);
         } catch (Throwable err) {
             Log.w(TAG, "Unable to configure TTS language/rate", err);

@@ -432,21 +432,46 @@ public class PromptRuntimeTest {
     @Test
     public void autoSendDelayAndQuickPresetsPersistAndFormatCleanly() {
         var ctx = RuntimeEnvironment.getApplication();
-        assertEquals(PromptConfigStore.AUTO_SEND_DELAY_SHORT, PromptConfigStore.readAutoSendDelayMs(ctx));
+        assertEquals(PromptConfigStore.AUTO_SEND_DELAY_DEFAULT, PromptConfigStore.readAutoSendDelayMs(ctx));
         assertTrue(PromptConfigStore.writeAutoSendDelayMs(ctx, PromptConfigStore.AUTO_SEND_DELAY_INSTANT));
         assertEquals(PromptConfigStore.AUTO_SEND_DELAY_INSTANT, PromptConfigStore.readAutoSendDelayMs(ctx));
-        assertTrue(PromptConfigStore.writeAutoSendDelayMs(ctx, PromptConfigStore.AUTO_SEND_DELAY_LONG));
-        assertEquals(PromptConfigStore.AUTO_SEND_DELAY_LONG, PromptConfigStore.readAutoSendDelayMs(ctx));
+        assertTrue(PromptConfigStore.writeAutoSendDelayMs(ctx, 4500));
+        assertEquals(4500, PromptConfigStore.readAutoSendDelayMs(ctx));
+        assertEquals("4.5s safety delay", PromptConfigStore.autoSendDelayLabel(4500));
+        assertTrue(PromptConfigStore.writeAutoSendDelayMs(ctx, 25000));
+        assertEquals(PromptConfigStore.AUTO_SEND_DELAY_MAX_MS, PromptConfigStore.readAutoSendDelayMs(ctx));
+
+        assertTrue(PromptConfigStore.isQuickPresetsEnabled(ctx));
+        assertTrue(PromptConfigStore.setQuickPresetsEnabled(ctx, false));
+        assertFalse(PromptConfigStore.isQuickPresetsEnabled(ctx));
+        assertTrue(PromptConfigStore.setQuickPresetsEnabled(ctx, true));
+
+        assertTrue(PromptConfigStore.isPresetAutoSendEnabled(ctx));
+        assertTrue(PromptConfigStore.setPresetAutoSendEnabled(ctx, false));
+        assertFalse(PromptConfigStore.isPresetAutoSendEnabled(ctx));
+        assertTrue(PromptConfigStore.setPresetAutoSendEnabled(ctx, true));
+
+        assertTrue(PromptConfigStore.isHapticFeedbackEnabled(ctx));
+        assertTrue(PromptConfigStore.setHapticFeedbackEnabled(ctx, false));
+        assertFalse(PromptConfigStore.isHapticFeedbackEnabled(ctx));
+        assertTrue(PromptConfigStore.setHapticFeedbackEnabled(ctx, true));
+
+        assertEquals(PromptConfigStore.DEFAULT_TTS_SPEED_PERCENT, PromptConfigStore.readTtsSpeedPercent(ctx));
+        assertTrue(PromptConfigStore.writeTtsSpeedPercent(ctx, 195));
+        assertEquals(195, PromptConfigStore.readTtsSpeedPercent(ctx));
+        assertEquals(1.95f, PromptConfigStore.readTtsSpeechRate(ctx), 0.001f);
 
         assertEquals("Spanish", PromptConfigStore.readTranslateLanguage(ctx));
         assertEquals("Hindi", PromptConfigStore.cycleTranslateLanguage(ctx));
         assertEquals("Hindi", PromptConfigStore.readTranslateLanguage(ctx));
+        assertTrue(PromptConfigStore.writeTranslateLanguage(ctx, "Italian"));
+        assertEquals("Italian", PromptConfigStore.readTranslateLanguage(ctx));
 
         List<PromptConfigStore.PresetPrompt> presets = PromptConfigStore.readQuickPresets(ctx);
         assertEquals(6, presets.size());
         assertEquals("Formal", presets.get(0).label);
-        assertEquals("Translate (Hindi)", presets.get(5).label);
-        assertTrue(presets.get(5).instruction.contains("Hindi"));
+        assertEquals("Translate (Italian)", presets.get(5).label);
+        assertTrue(presets.get(5).instruction.contains("Italian"));
 
         for (PromptConfigStore.PresetPrompt p : presets) {
             String spoken = RamblerTtsAudioSynthesizer.buildSpokenCommand(p.instruction);

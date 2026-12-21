@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-21T14:45:00",
-  "description": "v1.0.8: Added 1-step Undo Last Rewrite (in quick menu & auto-send countdown chip), 1.5s cancelable Auto-Send safety delay, long-press Quick Style Presets (Formal, Casual, Shorter, Longer, Emojify, Translate with configurable language), and automatic background TTS pre-caching for all presets.",
-  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.8/patches-1.0.8.mpp",
+  "created_at": "2026-12-21T21:42:00",
+  "description": "v1.0.9: Customizable Auto-Send safety countdown (3.0s default, 0–10s slider + custom seconds up to 15s, live ticking popup docked inside keyboard header strip so it never covers your text field), Custom Translate target language dialog, Quick Style visibility & auto-send toggles, haptic feedback toggle, Rambler TTS command speed selector & cache manager.",
+  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.9/patches-1.0.9.mpp",
   "signature_download_url": "",
-  "version": "1.0.8"
+  "version": "1.0.9"
 }

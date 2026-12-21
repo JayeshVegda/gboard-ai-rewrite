@@ -18,10 +18,12 @@ import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Material You (M3 Expressive) standalone settings hub for One-Tap AI Rewrite.
@@ -81,17 +83,21 @@ public final class AiRewriteSettingsActivity extends Activity {
         contentContainer.removeAllViews();
 
         boolean buttonEnabled = PromptConfigStore.isButtonEnabled(this);
+        boolean hapticEnabled = PromptConfigStore.isHapticFeedbackEnabled(this);
         String backend = PromptConfigStore.readRewriteBackend(this);
+        int ttsSpeedPercent = PromptConfigStore.readTtsSpeedPercent(this);
         PromptConfigStore.ActivePrompt active = PromptConfigStore.resolveActivePrompt(this);
         List<PromptConfigStore.RamblerPrompt> ramblerPrompts =
                 PromptConfigStore.readRamblerSavedPrompts(this);
         String style = PromptConfigStore.readRewriteStyle(this);
+        boolean quickPresetsEnabled = PromptConfigStore.isQuickPresetsEnabled(this);
+        boolean presetAutoSend = PromptConfigStore.isPresetAutoSendEnabled(this);
         String translateLang = PromptConfigStore.readTranslateLanguage(this);
         String autoSendMode = PromptConfigStore.readAutoSendMode(this);
         int autoSendDelayMs = PromptConfigStore.readAutoSendDelayMs(this);
         boolean autoSendOn = !PromptConfigStore.AUTO_SEND_OFF.equals(autoSendMode);
 
-        // 1. Master Toggle Card (Show / Hide ✨ button beside Mic)
+        // 1. Button & Feedback Switches
         addSwitchCard(
                 AiRewriteTheme.IconType.SPARKLES,
                 "Show ✨ AI Rewrite button",
@@ -99,10 +105,22 @@ public final class AiRewriteSettingsActivity extends Activity {
                         ? "Visible beside Gboard's microphone icon in all languages"
                         : "Hidden from keyboard header bar",
                 buttonEnabled,
-                AiRewriteTheme.CardPosition.SINGLE,
+                AiRewriteTheme.CardPosition.TOP,
                 checked -> {
                     PromptConfigStore.setButtonEnabled(this, checked);
                     OneTapRewriteButtonController.refreshVisibility();
+                    renderContent();
+                });
+        addSwitchCard(
+                AiRewriteTheme.IconType.SETTINGS,
+                "Haptic vibration on tap",
+                hapticEnabled
+                        ? "Tactile feedback when tapping ✨, Cancel, or Undo"
+                        : "Silent tap with no vibration",
+                hapticEnabled,
+                AiRewriteTheme.CardPosition.BOTTOM,
+                checked -> {
+                    PromptConfigStore.setHapticFeedbackEnabled(this, checked);
                     renderContent();
                 });
 
@@ -110,7 +128,7 @@ public final class AiRewriteSettingsActivity extends Activity {
         contentContainer.addView(AiRewriteTheme.sectionHeader(this, palette, "Active Prompt"));
         addInfoHeroCard(active, backend);
 
-        // 3. Rewrite Engine Selector
+        // 3. Rewrite Engine & TTS Speed / Cache
         contentContainer.addView(AiRewriteTheme.sectionHeader(this, palette, "AI Rewrite Engine"));
         boolean ramblerSelected = PromptConfigStore.BACKEND_RAMBLER_TTS.equals(backend);
         addSelectableRow(
@@ -122,7 +140,7 @@ public final class AiRewriteSettingsActivity extends Activity {
                 () -> {
                     PromptConfigStore.writeRewriteBackend(
                             this, PromptConfigStore.BACKEND_RAMBLER_TTS);
-                    RamblerTtsAudioSynthesizer.prewarmAsync(this, active.instruction);
+                    RamblerTtsAudioSynthesizer.prewarmActiveAndPresetsAsync(this);
                     renderContent();
                 });
         addSelectableRow(
@@ -136,6 +154,7 @@ public final class AiRewriteSettingsActivity extends Activity {
                             this, PromptConfigStore.BACKEND_WRITING_TOOLS);
                     renderContent();
                 });
+        addTtsSpeedAndCacheCard(ttsSpeedPercent);
 
         // 4. Prompt Source & Synced Rambler Prompts
         contentContainer.addView(AiRewriteTheme.sectionHeader(
@@ -191,9 +210,33 @@ public final class AiRewriteSettingsActivity extends Activity {
         contentContainer.addView(AiRewriteTheme.sectionHeader(this, palette, "Rewrite Strength"));
         addStyleSelectorCard(style);
 
-        // 4b. Quick Preset Translate Language
+        // 4b. Quick Menu & Translate Customization
         contentContainer.addView(AiRewriteTheme.sectionHeader(
-                this, palette, "Quick Preset: Translate Language"));
+                this, palette, "Long-Press Menu & Quick Translate"));
+        addSwitchCard(
+                AiRewriteTheme.IconType.STYLE,
+                "Show Quick Style preset grid",
+                quickPresetsEnabled
+                        ? "Shows Formal, Casual, Shorter, Longer, Emojify & Translate chips on long-press"
+                        : "Hidden — long-press shows only toggles and saved prompts",
+                quickPresetsEnabled,
+                AiRewriteTheme.CardPosition.TOP,
+                checked -> {
+                    PromptConfigStore.setQuickPresetsEnabled(this, checked);
+                    renderContent();
+                });
+        addSwitchCard(
+                AiRewriteTheme.IconType.SEND,
+                "Auto-send after Quick Style tap",
+                presetAutoSend
+                        ? "Quick Style presets follow your global Auto-Send & safety countdown settings"
+                        : "Quick Style presets replace text only without auto-sending",
+                presetAutoSend,
+                AiRewriteTheme.CardPosition.BOTTOM,
+                checked -> {
+                    PromptConfigStore.setPresetAutoSendEnabled(this, checked);
+                    renderContent();
+                });
         addTranslateLanguageCard(translateLang);
 
         // 5. After Rewrite (Auto-Send / Hit Enter)
@@ -546,38 +589,39 @@ public final class AiRewriteSettingsActivity extends Activity {
         descLp.bottomMargin = AiRewriteTheme.dp(this, 10);
         card.addView(desc, descLp);
 
-        String[] langs = PromptConfigStore.TRANSLATE_LANGUAGES;
+        String[] builtIns = PromptConfigStore.TRANSLATE_LANGUAGES;
+        boolean matchesBuiltIn = false;
+        for (String l : builtIns) {
+            if (l.equalsIgnoreCase(activeLang)) {
+                matchesBuiltIn = true;
+                break;
+            }
+        }
+        String customPillLabel = matchesBuiltIn ? "Custom…" : "Custom (" + activeLang + ")";
+        String[] labels = new String[builtIns.length + 1];
+        System.arraycopy(builtIns, 0, labels, 0, builtIns.length);
+        labels[builtIns.length] = customPillLabel;
+
         final int cols = 3;
-        for (int r = 0; r < langs.length; r += cols) {
+        for (int r = 0; r < labels.length; r += cols) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             for (int c = 0; c < cols; c++) {
                 int idx = r + c;
-                if (idx < langs.length) {
-                    final String lang = langs[idx];
-                    boolean selected = lang.equalsIgnoreCase(activeLang);
-                    TextView pill = new TextView(this);
-                    pill.setText(lang);
-                    pill.setGravity(Gravity.CENTER);
-                    pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-                    pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-                    pill.setTextColor(selected
-                            ? AiRewriteTheme.contrastOnAccent(palette.accent, palette.isDark)
-                            : palette.primary);
-                    pill.setPadding(AiRewriteTheme.dp(this, 6), AiRewriteTheme.dp(this, 9),
-                            AiRewriteTheme.dp(this, 6), AiRewriteTheme.dp(this, 9));
-                    pill.setBackground(AiRewriteTheme.pillBackground(
-                            this,
-                            selected ? palette.accent : palette.surfaceAlt,
-                            selected ? Color.TRANSPARENT : palette.stroke,
-                            palette.pressed,
-                            16));
-                    pill.setClickable(true);
-                    pill.setFocusable(true);
+                if (idx < labels.length) {
+                    boolean isCustom = (idx == builtIns.length);
+                    boolean selected = isCustom
+                            ? !matchesBuiltIn
+                            : labels[idx].equalsIgnoreCase(activeLang);
+                    TextView pill = buildSelectionPill(labels[idx], selected);
                     pill.setOnClickListener(v -> {
-                        PromptConfigStore.writeTranslateLanguage(this, lang);
-                        RamblerTtsAudioSynthesizer.prewarmActiveAndPresetsAsync(this);
-                        renderContent();
+                        if (isCustom) {
+                            showCustomLanguageDialog();
+                        } else {
+                            PromptConfigStore.writeTranslateLanguage(this, labels[idx]);
+                            RamblerTtsAudioSynthesizer.prewarmActiveAndPresetsAsync(this);
+                            renderContent();
+                        }
                     });
                     LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
                             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
@@ -592,13 +636,15 @@ public final class AiRewriteSettingsActivity extends Activity {
             }
             LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (r + cols < langs.length) {
+            if (r + cols < labels.length) {
                 rowLp.bottomMargin = AiRewriteTheme.dp(this, 8);
             }
             card.addView(row, rowLp);
         }
-        contentContainer.addView(card, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.topMargin = AiRewriteTheme.dp(this, 8);
+        contentContainer.addView(card, cardLp);
     }
 
     private void addAutoSendDelayCard(int activeDelayMs) {
@@ -610,8 +656,94 @@ public final class AiRewriteSettingsActivity extends Activity {
         card.setBackground(AiRewriteTheme.groupedCardBackground(
                 this, palette, AiRewriteTheme.CardPosition.SINGLE, false));
 
+        final TextView valueLabel = new TextView(this);
+        valueLabel.setText("Current countdown: " + PromptConfigStore.autoSendDelayLabel(activeDelayMs)
+                + " — tap Custom… for any value up to 15s.");
+        valueLabel.setTextColor(palette.secondary);
+        valueLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        LinearLayout.LayoutParams descLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        descLp.bottomMargin = AiRewriteTheme.dp(this, 10);
+        card.addView(valueLabel, descLp);
+
+        // Slider: 0.0s .. 10.0s in 0.5s increments (progress 0..20)
+        final SeekBar seekBar = new SeekBar(this);
+        seekBar.setMax(20);
+        seekBar.setProgress(Math.min(20, Math.max(0, Math.round(activeDelayMs / 500.0f))));
+        seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (fromUser) {
+                    int ms = progress * 500;
+                    valueLabel.setText("Current countdown: "
+                            + PromptConfigStore.autoSendDelayLabel(ms)
+                            + " — tap Custom… for any value up to 15s.");
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar sb) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar sb) {
+                int ms = sb.getProgress() * 500;
+                PromptConfigStore.writeAutoSendDelayMs(AiRewriteSettingsActivity.this, ms);
+                renderContent();
+            }
+        });
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sbLp.bottomMargin = AiRewriteTheme.dp(this, 10);
+        card.addView(seekBar, sbLp);
+
+        LinearLayout pillRow = new LinearLayout(this);
+        pillRow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] delays = {0, 2000, 3000, 5000, -1};
+        String[] labels = {"0s", "2.0s", "3.0s", "5.0s", "Custom…"};
+        boolean matchedPreset = (activeDelayMs == 0 || activeDelayMs == 2000
+                || activeDelayMs == 3000 || activeDelayMs == 5000);
+        for (int i = 0; i < delays.length; i++) {
+            final int dVal = delays[i];
+            boolean selected = (dVal >= 0 && dVal == activeDelayMs)
+                    || (dVal < 0 && !matchedPreset);
+            TextView pill = buildSelectionPill(labels[i], selected);
+            pill.setOnClickListener(v -> {
+                if (dVal < 0) {
+                    showCustomDelayDialog(activeDelayMs);
+                } else {
+                    PromptConfigStore.writeAutoSendDelayMs(this, dVal);
+                    renderContent();
+                }
+            });
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
+            if (i < delays.length - 1) {
+                pLp.rightMargin = AiRewriteTheme.dp(this, 6);
+            }
+            pillRow.addView(pill, pLp);
+        }
+        card.addView(pillRow);
+        contentContainer.addView(card, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void addTtsSpeedAndCacheCard(int speedPercent) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        int dp16 = AiRewriteTheme.dp(this, 16);
+        int dp12 = AiRewriteTheme.dp(this, 12);
+        card.setPadding(dp16, dp12, dp16, dp12);
+        card.setBackground(AiRewriteTheme.groupedCardBackground(
+                this, palette, AiRewriteTheme.CardPosition.SINGLE, false));
+
+        int cachedCount = RamblerTtsAudioSynthesizer.countCachedFiles(this);
         TextView desc = new TextView(this);
-        desc.setText("Gives you time to tap Cancel or Undo before Auto-Send delivers the message.");
+        desc.setText(String.format(
+                Locale.US,
+                "Rambler voice command speed: %.2fx  •  Cached audio clips: %d",
+                speedPercent / 100.0f,
+                cachedCount));
         desc.setTextColor(palette.secondary);
         desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         LinearLayout.LayoutParams descLp = new LinearLayout.LayoutParams(
@@ -621,47 +753,119 @@ public final class AiRewriteSettingsActivity extends Activity {
 
         LinearLayout pillRow = new LinearLayout(this);
         pillRow.setOrientation(LinearLayout.HORIZONTAL);
-        int[] delays = {
-                PromptConfigStore.AUTO_SEND_DELAY_INSTANT,
-                PromptConfigStore.AUTO_SEND_DELAY_SHORT,
-                PromptConfigStore.AUTO_SEND_DELAY_LONG
-        };
-        String[] labels = {"Instant (0s)", "1.5s Delay", "2.5s Delay"};
-        for (int i = 0; i < delays.length; i++) {
-            final int dVal = delays[i];
-            boolean selected = dVal == activeDelayMs;
-            TextView pill = new TextView(this);
-            pill.setText(labels[i]);
-            pill.setGravity(Gravity.CENTER);
-            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            pill.setTextColor(selected
-                    ? AiRewriteTheme.contrastOnAccent(palette.accent, palette.isDark)
-                    : palette.primary);
-            pill.setPadding(AiRewriteTheme.dp(this, 6), AiRewriteTheme.dp(this, 10),
-                    AiRewriteTheme.dp(this, 6), AiRewriteTheme.dp(this, 10));
-            pill.setBackground(AiRewriteTheme.pillBackground(
-                    this,
-                    selected ? palette.accent : palette.surfaceAlt,
-                    selected ? Color.TRANSPARENT : palette.stroke,
-                    palette.pressed,
-                    16));
-            pill.setClickable(true);
-            pill.setFocusable(true);
+        int[] speeds = {125, 165, 195};
+        String[] labels = {"1.25x Clear", "1.65x Fast", "1.95x Ultra"};
+        for (int i = 0; i < speeds.length; i++) {
+            final int sVal = speeds[i];
+            TextView pill = buildSelectionPill(labels[i], sVal == speedPercent);
             pill.setOnClickListener(v -> {
-                PromptConfigStore.writeAutoSendDelayMs(this, dVal);
+                PromptConfigStore.writeTtsSpeedPercent(this, sVal);
+                RamblerTtsAudioSynthesizer.prewarmActiveAndPresetsAsync(this);
                 renderContent();
             });
             LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
-            if (i < delays.length - 1) {
-                pLp.rightMargin = AiRewriteTheme.dp(this, 8);
-            }
+            pLp.rightMargin = AiRewriteTheme.dp(this, 6);
             pillRow.addView(pill, pLp);
         }
+        TextView clearBtn = buildSelectionPill("Clear Cache", false);
+        clearBtn.setOnClickListener(v -> {
+            int deleted = RamblerTtsAudioSynthesizer.clearCache(this);
+            RamblerTtsAudioSynthesizer.prewarmActiveAndPresetsAsync(this);
+            Toast.makeText(this, "Cleared " + deleted + " cached voice clips", Toast.LENGTH_SHORT).show();
+            renderContent();
+        });
+        pillRow.addView(clearBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(pillRow);
-        contentContainer.addView(card, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.topMargin = AiRewriteTheme.dp(this, 8);
+        contentContainer.addView(card, cardLp);
+    }
+
+    private TextView buildSelectionPill(String label, boolean selected) {
+        TextView pill = new TextView(this);
+        pill.setText(label);
+        pill.setGravity(Gravity.CENTER);
+        pill.setSingleLine(true);
+        pill.setEllipsize(TextUtils.TruncateAt.END);
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        pill.setTextColor(selected
+                ? AiRewriteTheme.contrastOnAccent(palette.accent, palette.isDark)
+                : palette.primary);
+        pill.setPadding(AiRewriteTheme.dp(this, 6), AiRewriteTheme.dp(this, 9),
+                AiRewriteTheme.dp(this, 6), AiRewriteTheme.dp(this, 9));
+        pill.setBackground(AiRewriteTheme.pillBackground(
+                this,
+                selected ? palette.accent : palette.surfaceAlt,
+                selected ? Color.TRANSPARENT : palette.stroke,
+                palette.pressed,
+                16));
+        pill.setClickable(true);
+        pill.setFocusable(true);
+        return pill;
+    }
+
+    private void showCustomDelayDialog(int currentDelayMs) {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        int pad = AiRewriteTheme.dp(this, 18);
+        body.setPadding(pad, AiRewriteTheme.dp(this, 8), pad, AiRewriteTheme.dp(this, 4));
+
+        final EditText input = new EditText(this);
+        input.setHint("Seconds (0 to 15, e.g. 3.5 or 6)");
+        input.setText(String.format(Locale.US, "%.1f", currentDelayMs / 1000.0f));
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        body.addView(input);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Custom Auto-Send Delay (seconds)")
+                .setView(body)
+                .setPositiveButton("Save", (d, w) -> {
+                    String raw = input.getText() == null ? "" : input.getText().toString().trim();
+                    try {
+                        float secs = Float.parseFloat(raw);
+                        int ms = Math.round(secs * 1000f);
+                        PromptConfigStore.writeAutoSendDelayMs(this, ms);
+                        renderContent();
+                    } catch (NumberFormatException err) {
+                        Toast.makeText(this, "Enter a valid number (0–15)", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showCustomLanguageDialog() {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        int pad = AiRewriteTheme.dp(this, 18);
+        body.setPadding(pad, AiRewriteTheme.dp(this, 8), pad, AiRewriteTheme.dp(this, 4));
+
+        final EditText input = new EditText(this);
+        input.setHint("e.g. Italian, Arabic, Korean, Marathi");
+        input.setText(PromptConfigStore.readTranslateLanguage(this));
+        input.setInputType(InputType.TYPE_CLASS_TEXT);
+        body.addView(input);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Custom Translate Target Language")
+                .setView(body)
+                .setPositiveButton("Save", (d, w) -> {
+                    String lang = input.getText() == null ? "" : input.getText().toString().trim();
+                    if (lang.isEmpty()) {
+                        Toast.makeText(this, "Language cannot be empty", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    PromptConfigStore.writeTranslateLanguage(this, lang);
+                    RamblerTtsAudioSynthesizer.prewarmActiveAndPresetsAsync(this);
+                    renderContent();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void showCustomPromptDialog() {

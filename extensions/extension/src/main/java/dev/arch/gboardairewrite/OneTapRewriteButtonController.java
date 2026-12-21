@@ -610,15 +610,21 @@ public final class OneTapRewriteButtonController {
 
         btn.setOnClickListener(v -> onRewriteClicked(btn));
         btn.setOnLongClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            maybePerformHaptic(v, HapticFeedbackConstants.LONG_PRESS);
             showQuickMenuDialog(btn);
             return true;
         });
         return btn;
     }
 
+    private static void maybePerformHaptic(View view, int feedbackConstant) {
+        if (view != null && PromptConfigStore.isHapticFeedbackEnabled(view.getContext())) {
+            view.performHapticFeedback(feedbackConstant);
+        }
+    }
+
     private static void onRewriteClicked(FrameLayout btn) {
-        btn.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        maybePerformHaptic(btn, HapticFeedbackConstants.KEYBOARD_TAP);
         if (cancelPendingAutoSend()) {
             showToast(btn.getContext(), "Auto-send cancelled (text kept)");
             return;
@@ -631,10 +637,11 @@ public final class OneTapRewriteButtonController {
 
         Context ctx = btn.getContext();
         PromptConfigStore.ActivePrompt prompt = PromptConfigStore.resolveActivePrompt(ctx);
-        runRewriteWithInstruction(btn, prompt.instruction);
+        runRewriteWithInstruction(btn, prompt.instruction, true);
     }
 
-    private static void runRewriteWithInstruction(FrameLayout btn, String instruction) {
+    private static void runRewriteWithInstruction(
+            FrameLayout btn, String instruction, boolean allowAutoSend) {
         if (btn == null || instruction == null || instruction.trim().isEmpty()) {
             return;
         }
@@ -664,6 +671,9 @@ public final class OneTapRewriteButtonController {
                                 capture.snapshot, rewrittenText);
                         if (!applied) {
                             showToast(ctx, "Text changed before rewrite completed");
+                            return;
+                        }
+                        if (!allowAutoSend) {
                             return;
                         }
                         String autoSendMode = PromptConfigStore.readAutoSendMode(ctx);
@@ -702,17 +712,40 @@ public final class OneTapRewriteButtonController {
 
         pendingAutoSend = true;
         btn.setContentDescription("Tap to cancel auto-send");
-        showAutoSendCancelPopup(btn, delayMs);
-        MAIN_HANDLER.postAtTime(() -> {
-            cancelPendingAutoSend();
-            AiRewriteSessionManager.dispatchAutoSend(snapshot, autoSendMode);
-        }, AUTO_SEND_TOKEN, SystemClock.uptimeMillis() + delayMs);
+        TextView countdownTv = showAutoSendCancelPopup(btn, delayMs);
+        final long endElapsedMs = SystemClock.elapsedRealtime() + delayMs;
+        final Runnable[] tickTask = new Runnable[1];
+        tickTask[0] = () -> {
+            if (!pendingAutoSend) {
+                return;
+            }
+            long remainingMs = endElapsedMs - SystemClock.elapsedRealtime();
+            if (remainingMs <= 0L) {
+                cancelPendingAutoSend();
+                AiRewriteSessionManager.dispatchAutoSend(snapshot, autoSendMode);
+                return;
+            }
+            if (countdownTv != null) {
+                countdownTv.setText(formatCountdownText(remainingMs));
+            }
+            long nextStep = Math.min(250L, remainingMs);
+            MAIN_HANDLER.postAtTime(
+                    tickTask[0], AUTO_SEND_TOKEN, SystemClock.uptimeMillis() + nextStep);
+        };
+        long firstStep = Math.min(250L, delayMs);
+        MAIN_HANDLER.postAtTime(
+                tickTask[0], AUTO_SEND_TOKEN, SystemClock.uptimeMillis() + firstStep);
     }
 
-    private static void showAutoSendCancelPopup(FrameLayout btn, int delayMs) {
+    private static String formatCountdownText(long remainingMs) {
+        double secs = Math.max(0.1, Math.ceil(remainingMs / 100.0) / 10.0);
+        return String.format(java.util.Locale.US, "Sending %.1fs · Cancel", secs);
+    }
+
+    private static TextView showAutoSendCancelPopup(FrameLayout btn, int delayMs) {
         try {
             if (btn == null || !btn.isAttachedToWindow() || btn.getWindowToken() == null) {
-                return;
+                return null;
             }
             Context ctx = btn.getContext();
             AiRewriteTheme.Palette pal = AiRewriteTheme.palette(ctx);
@@ -720,44 +753,43 @@ public final class OneTapRewriteButtonController {
             LinearLayout chip = new LinearLayout(ctx);
             chip.setOrientation(LinearLayout.HORIZONTAL);
             chip.setGravity(Gravity.CENTER_VERTICAL);
-            chip.setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8));
+            chip.setPadding(dp(ctx, 11), dp(ctx, 5), dp(ctx, 7), dp(ctx, 5));
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(pal.accentContainer);
-            bg.setCornerRadius(AiRewriteTheme.dpf(ctx, 20f));
+            bg.setCornerRadius(AiRewriteTheme.dpf(ctx, 18f));
             bg.setStroke(dp(ctx, 1), pal.accent);
             chip.setBackground(bg);
-            chip.setElevation(AiRewriteTheme.dpf(ctx, 6f));
+            chip.setElevation(AiRewriteTheme.dpf(ctx, 4f));
 
-            String secLabel = String.format(java.util.Locale.US, "%.1fs", delayMs / 1000.0);
             TextView cancelTv = new TextView(ctx);
-            cancelTv.setText("Sending in " + secLabel + "… Tap to cancel");
+            cancelTv.setText(formatCountdownText(delayMs));
             cancelTv.setTextColor(pal.onAccentContainer);
-            cancelTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            cancelTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             cancelTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             cancelTv.setClickable(true);
             cancelTv.setFocusable(true);
             cancelTv.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                maybePerformHaptic(v, HapticFeedbackConstants.KEYBOARD_TAP);
                 cancelPendingAutoSend();
                 showToast(ctx, "Auto-send cancelled");
             });
             LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            cLp.rightMargin = dp(ctx, 8);
+            cLp.rightMargin = dp(ctx, 7);
             chip.addView(cancelTv, cLp);
 
             TextView undoTv = new TextView(ctx);
             undoTv.setText("Undo");
             undoTv.setTextColor(AiRewriteTheme.contrastOnAccent(pal.accent, pal.isDark));
-            undoTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            undoTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             undoTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            undoTv.setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 10), dp(ctx, 4));
+            undoTv.setPadding(dp(ctx, 9), dp(ctx, 3), dp(ctx, 9), dp(ctx, 3));
             undoTv.setBackground(AiRewriteTheme.pillBackground(
                     ctx, pal.accent, Color.TRANSPARENT, pal.pressed, 12));
             undoTv.setClickable(true);
             undoTv.setFocusable(true);
             undoTv.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                maybePerformHaptic(v, HapticFeedbackConstants.KEYBOARD_TAP);
                 cancelPendingAutoSend();
                 AiRewriteSessionManager.UndoResult res = AiRewriteSessionManager.undoLastRewrite();
                 showToast(ctx, res.ok ? "Undid rewrite & cancelled send" : res.errorMessage);
@@ -774,12 +806,17 @@ public final class OneTapRewriteButtonController {
             popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             pendingSendPopup = new WeakReference<>(popup);
 
+            // Anchor inside Gboard's header strip (y >= loc[1]) so we never overlay the app's
+            // input box above the keyboard while the user reads the rewritten text.
             int[] loc = new int[2];
             btn.getLocationInWindow(loc);
-            int yPos = loc[1] > dp(ctx, 56) ? loc[1] - dp(ctx, 48) : Math.max(dp(ctx, 8), loc[1]);
-            popup.showAtLocation(btn, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, yPos);
+            int barH = btn.getHeight() > 0 ? btn.getHeight() : dp(ctx, 42);
+            int yPos = Math.max(0, loc[1] + Math.max(dp(ctx, 2), (barH - dp(ctx, 32)) / 2));
+            popup.showAtLocation(btn, Gravity.TOP | Gravity.START, dp(ctx, 8), yPos);
+            return cancelTv;
         } catch (Throwable err) {
             Log.w(TAG, "Unable to show auto-send cancel popup", err);
+            return null;
         }
     }
 
@@ -981,7 +1018,10 @@ public final class OneTapRewriteButtonController {
         }
 
         // One-Off Style Presets Grid (2 rows x 3 columns)
-        List<PromptConfigStore.PresetPrompt> presets = PromptConfigStore.readQuickPresets(ctx);
+        List<PromptConfigStore.PresetPrompt> presets =
+                PromptConfigStore.isQuickPresetsEnabled(ctx)
+                        ? PromptConfigStore.readQuickPresets(ctx)
+                        : java.util.Collections.emptyList();
         if (!presets.isEmpty()) {
             TextView presetLabel = new TextView(ctx);
             presetLabel.setText("Quick Style (1-tap rewrite · hold Translate to switch language)");
@@ -992,6 +1032,7 @@ public final class OneTapRewriteButtonController {
             plLp.bottomMargin = dp(ctx, 6);
             sheet.addView(presetLabel, plLp);
 
+            final boolean presetAutoSend = PromptConfigStore.isPresetAutoSendEnabled(ctx);
             final int cols = 3;
             for (int r = 0; r < presets.size(); r += cols) {
                 LinearLayout row = new LinearLayout(ctx);
@@ -1008,12 +1049,13 @@ public final class OneTapRewriteButtonController {
                                     ? (FrameLayout) anchorView
                                     : activeButton.get();
                             if (targetBtn != null) {
-                                runRewriteWithInstruction(targetBtn, preset.instruction);
+                                runRewriteWithInstruction(
+                                        targetBtn, preset.instruction, presetAutoSend);
                             }
                         });
                         if ("translate".equals(preset.id)) {
                             chip.setOnLongClickListener(v -> {
-                                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                                maybePerformHaptic(v, HapticFeedbackConstants.LONG_PRESS);
                                 String nextLang = PromptConfigStore.cycleTranslateLanguage(ctx);
                                 chip.setText("Translate (" + nextLang + ")");
                                 RamblerTtsAudioSynthesizer.prewarmActiveAndPresetsAsync(ctx);
