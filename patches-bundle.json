@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-21T13:52:00",
-  "description": "v1.0.5: Fixed custom instruction following (expansion / longer text, Spanish / other language & tone requests) by restoring diverse few-shot examples & instruction-obedience rules in PromptBuilder, plus active prompt logging.",
-  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.5/patches-1.0.5.mpp",
+  "created_at": "2026-12-21T14:12:00",
+  "description": "v1.0.6: Route One-Tap AI Rewrite through Gboard's native Rambler Gemini v3 backend (via silent offline Android TextToSpeech -> 16 kHz Opus NewS3Recognizer stream + <custom_instruction> + surroundingText), with cached audio for repeated taps and an Engine toggle back to Writing Tools.",
+  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.6/patches-1.0.6.mpp",
   "signature_download_url": "",
-  "version": "1.0.5"
+  "version": "1.0.6"
 }

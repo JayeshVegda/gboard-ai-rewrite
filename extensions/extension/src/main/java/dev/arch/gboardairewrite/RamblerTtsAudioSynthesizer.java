@@ -1,0 +1,470 @@
+package dev.arch.gboardairewrite;
+
+import android.content.Context;
+import android.os.Bundle;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
+import android.util.Log;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Generates and disk-caches offline 16 kHz, 16-bit signed mono PCM voice commands via Android's
+ * {@link TextToSpeech#synthesizeToFile} (zero speaker output, zero microphone access) so Rambler's
+ * native {@code NewS3Recognizer} ({@code gboard_gemini_v3_streaming_voice_edit_mul}) can be invoked
+ * headlessly in one tap.
+ */
+public final class RamblerTtsAudioSynthesizer {
+    private static final String TAG = "GboardAiRewrite";
+    private static final String CACHE_DIR_NAME = "ai_rewrite_tts";
+    private static final int MAX_CACHE_FILES = 24;
+    private static final int TARGET_SAMPLE_RATE = 16000;
+    private static final float SPEECH_RATE = 1.15f;
+    private static final long INIT_TIMEOUT_MS = 8000L;
+    private static final long SYNTH_TIMEOUT_MS = 10000L;
+    private static final int MAX_SPOKEN_INSTRUCTION_CHARS = 240;
+
+    // 120 ms lead + 240 ms trail silence at 16 kHz mono 16-bit gives VAD clean boundaries.
+    private static final int LEAD_SILENCE_SAMPLES = 1920;
+    private static final int TRAIL_SILENCE_SAMPLES = 3840;
+    private static final int SILENCE_THRESHOLD_ABS = 180;
+
+    private static final Object TTS_LOCK = new Object();
+    private static TextToSpeech cachedTts;
+    private static volatile boolean ttsReady = false;
+    private static volatile CompletableFuture<Boolean> ttsInitFuture;
+    private static final Map<String, CompletableFuture<Void>> IN_FLIGHT_UTTERANCES =
+            new ConcurrentHashMap<>();
+
+    private RamblerTtsAudioSynthesizer() {
+    }
+
+    /**
+     * Builds the concise voice-edit command spoken to Rambler S3. The full custom instruction is also
+     * placed inside {@code userPreferences} ({@code <custom_instruction>}), so even long prompts
+     * remain fast to synthesize while unambiguous as an edit command rather than raw dictation.
+     */
+    public static String buildSpokenCommand(String instruction) {
+        String clean = instruction == null ? "" : instruction.replaceAll("\\s+", " ").trim();
+        if (clean.isEmpty()) {
+            return "Rewrite all of the existing text in the input field to fix grammar and improve clarity.";
+        }
+        if (clean.length() > MAX_SPOKEN_INSTRUCTION_CHARS) {
+            return "Please rewrite all of the existing text in the input field according to my custom instruction.";
+        }
+        return "Please rewrite all of the existing text in the input field according to this instruction: "
+                + clean;
+    }
+
+    /**
+     * Quietly warms the on-disk PCM cache when a user selects or saves a prompt.
+     */
+    public static void prewarmAsync(Context context, String instruction) {
+        if (context == null) {
+            return;
+        }
+        final Context appContext = context.getApplicationContext() != null
+                ? context.getApplicationContext()
+                : context;
+        final String spoken = buildSpokenCommand(instruction);
+        Thread t = new Thread(() -> {
+            try {
+                synthesize16kMonoPcm(appContext, spoken);
+            } catch (Throwable ignored) {
+                // Prewarm is best-effort only.
+            }
+        }, "ai-rewrite-tts-prewarm");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Returns raw 16 kHz 16-bit signed little-endian mono PCM for {@code spokenPhrase}, serving from
+     * disk cache when already synthesized.
+     */
+    public static byte[] synthesize16kMonoPcm(Context context, String spokenPhrase)
+            throws IOException {
+        if (context == null) {
+            throw new IOException("Context is null");
+        }
+        String phrase = spokenPhrase == null ? "" : spokenPhrase.trim();
+        if (phrase.isEmpty()) {
+            throw new IOException("Spoken command is empty");
+        }
+
+        File cacheDir = new File(context.getCacheDir(), CACHE_DIR_NAME);
+        if (!cacheDir.exists() && !cacheDir.mkdirs() && !cacheDir.isDirectory()) {
+            throw new IOException("Failed creating TTS cache directory");
+        }
+
+        String key = sha256Hex("v1|" + SPEECH_RATE + "|" + phrase);
+        File pcmFile = new File(cacheDir, key + ".pcm");
+        byte[] cached = readExistingPcm(pcmFile);
+        if (cached != null && cached.length >= 6400) {
+            return cached;
+        }
+
+        TextToSpeech tts = ensureTtsReady(context);
+        File tempWav = File.createTempFile("tts_" + key.substring(0, 8) + "_", ".wav", cacheDir);
+        try {
+            String utteranceId = "ai_rw_" + UUID.randomUUID();
+            CompletableFuture<Void> done = new CompletableFuture<>();
+            IN_FLIGHT_UTTERANCES.put(utteranceId, done);
+
+            Bundle params = new Bundle();
+            int rc;
+            synchronized (TTS_LOCK) {
+                rc = tts.synthesizeToFile(phrase, params, tempWav, utteranceId);
+            }
+            if (rc != TextToSpeech.SUCCESS) {
+                throw new IOException("TextToSpeech.synthesizeToFile returned error code " + rc);
+            }
+
+            try {
+                done.get(SYNTH_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            } catch (Exception err) {
+                throw new IOException("TTS synthesis timed out or failed: " + err.getMessage(), err);
+            } finally {
+                IN_FLIGHT_UTTERANCES.remove(utteranceId);
+            }
+
+            byte[] wavBytes = readFileBytes(tempWav);
+            byte[] pcmBytes = wavTo16kMonoPcm(wavBytes);
+            if (pcmBytes.length < 3200) {
+                throw new IOException("Synthesized PCM audio is empty (" + pcmBytes.length + " B)");
+            }
+
+            writeCacheAtomically(cacheDir, pcmFile, pcmBytes);
+            return pcmBytes;
+        } finally {
+            if (tempWav.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tempWav.delete();
+            }
+        }
+    }
+
+    /**
+     * Parses a standard RIFF PCM WAV buffer, mixes stereo/multi-channel audio down to mono,
+     * resamples linearly to 16,000 Hz 16-bit signed LE PCM, and pads clean VAD silence margins.
+     */
+    static byte[] wavTo16kMonoPcm(byte[] wavBytes) throws IOException {
+        if (wavBytes == null || wavBytes.length < 44) {
+            throw new IOException("Invalid WAV file (too small)");
+        }
+        if (wavBytes[0] != 'R' || wavBytes[1] != 'I' || wavBytes[2] != 'F' || wavBytes[3] != 'F'
+                || wavBytes[8] != 'W' || wavBytes[9] != 'A' || wavBytes[10] != 'V' || wavBytes[11] != 'E') {
+            throw new IOException("Invalid RIFF/WAVE header");
+        }
+
+        int channels = 0;
+        int sampleRate = 0;
+        int bitsPerSample = 0;
+        int audioFormat = 0;
+        int dataOffset = -1;
+        int dataLength = 0;
+
+        int pos = 12;
+        while (pos + 8 <= wavBytes.length) {
+            String chunkId = new String(wavBytes, pos, 4, StandardCharsets.US_ASCII);
+            int chunkSize = readIntLE(wavBytes, pos + 4);
+            pos += 8;
+            if (chunkSize < 0 || pos + chunkSize > wavBytes.length) {
+                if ("data".equals(chunkId) && pos < wavBytes.length) {
+                    dataOffset = pos;
+                    dataLength = wavBytes.length - pos;
+                }
+                break;
+            }
+            if ("fmt ".equals(chunkId) && chunkSize >= 16) {
+                audioFormat = readUShortLE(wavBytes, pos);
+                channels = readUShortLE(wavBytes, pos + 2);
+                sampleRate = readIntLE(wavBytes, pos + 4);
+                bitsPerSample = readUShortLE(wavBytes, pos + 14);
+            } else if ("data".equals(chunkId)) {
+                dataOffset = pos;
+                dataLength = chunkSize;
+                break;
+            }
+            pos += chunkSize + (chunkSize & 1);
+        }
+
+        if (audioFormat != 1 || channels <= 0 || sampleRate <= 0 || (bitsPerSample != 16 && bitsPerSample != 8)) {
+            throw new IOException("Unsupported WAV format: fmt=" + audioFormat
+                    + " ch=" + channels + " rate=" + sampleRate + " bits=" + bitsPerSample);
+        }
+        if (dataOffset < 0 || dataLength <= 0) {
+            throw new IOException("WAV missing PCM data chunk");
+        }
+
+        int bytesPerSample = bitsPerSample / 8;
+        int frameBytes = channels * bytesPerSample;
+        int frameCount = dataLength / frameBytes;
+        if (frameCount <= 0) {
+            return new byte[0];
+        }
+
+        short[] mono = new short[frameCount];
+        for (int i = 0; i < frameCount; i++) {
+            int base = dataOffset + (i * frameBytes);
+            int sum = 0;
+            for (int c = 0; c < channels; c++) {
+                int sOff = base + (c * bytesPerSample);
+                int sample;
+                if (bitsPerSample == 16) {
+                    sample = (short) ((wavBytes[sOff] & 0xFF) | ((wavBytes[sOff + 1] & 0xFF) << 8));
+                } else {
+                    sample = ((wavBytes[sOff] & 0xFF) - 128) << 8;
+                }
+                sum += sample;
+            }
+            mono[i] = (short) (sum / channels);
+        }
+
+        short[] resampled = sampleRate == TARGET_SAMPLE_RATE
+                ? mono
+                : resampleLinear(mono, sampleRate, TARGET_SAMPLE_RATE);
+
+        int firstSpeech = -1;
+        int lastSpeech = -1;
+        for (int i = 0; i < resampled.length; i++) {
+            if (Math.abs((int) resampled[i]) >= SILENCE_THRESHOLD_ABS) {
+                if (firstSpeech < 0) {
+                    firstSpeech = i;
+                }
+                lastSpeech = i;
+            }
+        }
+        if (firstSpeech < 0) {
+            return new byte[0];
+        }
+
+        int coreLen = (lastSpeech - firstSpeech) + 1;
+        int totalSamples = LEAD_SILENCE_SAMPLES + coreLen + TRAIL_SILENCE_SAMPLES;
+        byte[] pcmOut = new byte[totalSamples * 2];
+        for (int i = 0; i < coreLen; i++) {
+            short v = resampled[firstSpeech + i];
+            int outIdx = (LEAD_SILENCE_SAMPLES + i) * 2;
+            pcmOut[outIdx] = (byte) (v & 0xFF);
+            pcmOut[outIdx + 1] = (byte) ((v >>> 8) & 0xFF);
+        }
+        return pcmOut;
+    }
+
+    private static short[] resampleLinear(short[] src, int srcRate, int dstRate) {
+        int outLen = Math.max(1, (int) Math.round(((long) src.length * (double) dstRate) / (double) srcRate));
+        short[] dst = new short[outLen];
+        double ratio = (double) (src.length - 1) / Math.max(1, outLen - 1);
+        for (int i = 0; i < outLen; i++) {
+            double srcPos = i * ratio;
+            int idx0 = (int) srcPos;
+            int idx1 = Math.min(idx0 + 1, src.length - 1);
+            double frac = srcPos - idx0;
+            double interp = (src[idx0] * (1.0 - frac)) + (src[idx1] * frac);
+            dst[i] = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, Math.round(interp)));
+        }
+        return dst;
+    }
+
+    private static TextToSpeech ensureTtsReady(Context context) throws IOException {
+        CompletableFuture<Boolean> initFuture;
+        synchronized (TTS_LOCK) {
+            if (cachedTts != null && ttsReady) {
+                return cachedTts;
+            }
+            if (cachedTts == null || (ttsInitFuture != null && ttsInitFuture.isDone() && !ttsReady)) {
+                if (cachedTts != null) {
+                    try {
+                        cachedTts.shutdown();
+                    } catch (Throwable ignored) {
+                    }
+                    cachedTts = null;
+                }
+                final CompletableFuture<Boolean> pending = new CompletableFuture<>();
+                ttsInitFuture = pending;
+                final AtomicBoolean resolved = new AtomicBoolean(false);
+                final Context appContext = context.getApplicationContext() != null
+                        ? context.getApplicationContext()
+                        : context;
+                TextToSpeech engine = new TextToSpeech(appContext, status -> {
+                    boolean ok = (status == TextToSpeech.SUCCESS);
+                    ttsReady = ok;
+                    if (ok) {
+                        synchronized (TTS_LOCK) {
+                            if (cachedTts != null) {
+                                configureTts(cachedTts);
+                            }
+                        }
+                    }
+                    if (resolved.compareAndSet(false, true)) {
+                        pending.complete(ok);
+                    }
+                });
+                engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override
+                    public void onStart(String utteranceId) {
+                    }
+
+                    @Override
+                    public void onDone(String utteranceId) {
+                        CompletableFuture<Void> f = IN_FLIGHT_UTTERANCES.remove(utteranceId);
+                        if (f != null) {
+                            f.complete(null);
+                        }
+                    }
+
+                    @Override
+                    public void onError(String utteranceId) {
+                        onError(utteranceId, TextToSpeech.ERROR);
+                    }
+
+                    @Override
+                    public void onError(String utteranceId, int errorCode) {
+                        CompletableFuture<Void> f = IN_FLIGHT_UTTERANCES.remove(utteranceId);
+                        if (f != null) {
+                            f.completeExceptionally(new IOException("TTS error " + errorCode));
+                        }
+                    }
+                });
+                cachedTts = engine;
+            }
+            initFuture = ttsInitFuture;
+        }
+
+        try {
+            Boolean ok = initFuture.get(INIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            if (!Boolean.TRUE.equals(ok)) {
+                throw new IOException("Android TextToSpeech initialization failed");
+            }
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("Timed out waiting for Android TextToSpeech", e);
+        }
+
+        synchronized (TTS_LOCK) {
+            if (cachedTts == null || !ttsReady) {
+                throw new IOException("Android TextToSpeech unavailable");
+            }
+            configureTts(cachedTts);
+            return cachedTts;
+        }
+    }
+
+    private static void configureTts(TextToSpeech tts) {
+        try {
+            int langResult = tts.setLanguage(Locale.US);
+            if (langResult == TextToSpeech.LANG_MISSING_DATA
+                    || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                tts.setLanguage(Locale.ENGLISH);
+            }
+            tts.setSpeechRate(SPEECH_RATE);
+            tts.setPitch(1.0f);
+        } catch (Throwable err) {
+            Log.w(TAG, "Unable to configure TTS language/rate", err);
+        }
+    }
+
+    private static byte[] readExistingPcm(File file) {
+        if (!file.isFile() || file.length() <= 0) {
+            return null;
+        }
+        try {
+            // Touch mtime for simple LRU cache eviction.
+            //noinspection ResultOfMethodCallIgnored
+            file.setLastModified(System.currentTimeMillis());
+            return readFileBytes(file);
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static void writeCacheAtomically(File cacheDir, File target, byte[] pcmBytes) {
+        File tmp = new File(cacheDir, target.getName() + ".tmp");
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(pcmBytes);
+            fos.flush();
+            if (target.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                target.delete();
+            }
+            if (!tmp.renameTo(target)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+            pruneCache(cacheDir);
+        } catch (IOException err) {
+            Log.w(TAG, "Failed writing TTS PCM cache", err);
+            if (tmp.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        }
+    }
+
+    private static void pruneCache(File cacheDir) {
+        File[] files = cacheDir.listFiles((dir, name) -> name.endsWith(".pcm"));
+        if (files == null || files.length <= MAX_CACHE_FILES) {
+            return;
+        }
+        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+        int toRemove = files.length - MAX_CACHE_FILES;
+        for (int i = 0; i < toRemove; i++) {
+            //noinspection ResultOfMethodCallIgnored
+            files[i].delete();
+        }
+    }
+
+    private static byte[] readFileBytes(File file) throws IOException {
+        try (FileInputStream fis = new FileInputStream(file);
+                ByteArrayOutputStream bos = new ByteArrayOutputStream((int) Math.max(4096, file.length()))) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = fis.read(buf)) >= 0) {
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        }
+    }
+
+    private static int readUShortLE(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);
+    }
+
+    private static int readIntLE(byte[] b, int off) {
+        return (b[off] & 0xFF)
+                | ((b[off + 1] & 0xFF) << 8)
+                | ((b[off + 2] & 0xFF) << 16)
+                | ((b[off + 3] & 0xFF) << 24);
+    }
+
+    private static String sha256Hex(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte value : digest) {
+                sb.append(Character.forDigit((value >>> 4) & 0xF, 16));
+                sb.append(Character.forDigit(value & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Exception err) {
+            return Integer.toHexString(input.hashCode());
+        }
+    }
+}

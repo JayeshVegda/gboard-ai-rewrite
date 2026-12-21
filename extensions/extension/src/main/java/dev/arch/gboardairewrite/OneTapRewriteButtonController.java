@@ -698,7 +698,8 @@ public final class OneTapRewriteButtonController {
         titleCol.addView(titleTv);
 
         TextView subTv = new TextView(ctx);
-        subTv.setText(current.label);
+        String activeBackend = PromptConfigStore.readRewriteBackend(ctx);
+        subTv.setText(PromptConfigStore.backendLabel(activeBackend) + " • " + current.label);
         subTv.setTextColor(pal.accent);
         subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         subTv.setSingleLine(true);

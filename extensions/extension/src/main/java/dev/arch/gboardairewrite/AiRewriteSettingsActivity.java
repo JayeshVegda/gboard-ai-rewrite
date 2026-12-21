@@ -81,6 +81,7 @@ public final class AiRewriteSettingsActivity extends Activity {
         contentContainer.removeAllViews();
 
         boolean buttonEnabled = PromptConfigStore.isButtonEnabled(this);
+        String backend = PromptConfigStore.readRewriteBackend(this);
         PromptConfigStore.ActivePrompt active = PromptConfigStore.resolveActivePrompt(this);
         List<PromptConfigStore.RamblerPrompt> ramblerPrompts =
                 PromptConfigStore.readRamblerSavedPrompts(this);
@@ -105,9 +106,36 @@ public final class AiRewriteSettingsActivity extends Activity {
 
         // 2. Active Prompt Summary Hero Card
         contentContainer.addView(AiRewriteTheme.sectionHeader(this, palette, "Active Prompt"));
-        addInfoHeroCard(active);
+        addInfoHeroCard(active, backend);
 
-        // 3. Prompt Source & Synced Rambler Prompts
+        // 3. Rewrite Engine Selector
+        contentContainer.addView(AiRewriteTheme.sectionHeader(this, palette, "AI Rewrite Engine"));
+        boolean ramblerSelected = PromptConfigStore.BACKEND_RAMBLER_TTS.equals(backend);
+        addSelectableRow(
+                AiRewriteTheme.IconType.SPARKLES,
+                "★ Rambler Gemini v3 (Recommended)",
+                "Uses Gboard's full Gemini voice-edit backend via offline TTS audio + your custom instruction (best for tone, British style, translation & length)",
+                ramblerSelected,
+                AiRewriteTheme.CardPosition.TOP,
+                () -> {
+                    PromptConfigStore.writeRewriteBackend(
+                            this, PromptConfigStore.BACKEND_RAMBLER_TTS);
+                    RamblerTtsAudioSynthesizer.prewarmAsync(this, active.instruction);
+                    renderContent();
+                });
+        addSelectableRow(
+                AiRewriteTheme.IconType.PROMPT,
+                "Google Writing Tools (Fast)",
+                "Uses lightweight stylization API directly (faster, but limited support for freeform custom instructions)",
+                !ramblerSelected,
+                AiRewriteTheme.CardPosition.BOTTOM,
+                () -> {
+                    PromptConfigStore.writeRewriteBackend(
+                            this, PromptConfigStore.BACKEND_WRITING_TOOLS);
+                    renderContent();
+                });
+
+        // 4. Prompt Source & Synced Rambler Prompts
         contentContainer.addView(AiRewriteTheme.sectionHeader(
                 this,
                 palette,
@@ -127,6 +155,8 @@ public final class AiRewriteSettingsActivity extends Activity {
                 positionFor(idx++, totalPromptCards),
                 () -> {
                     PromptConfigStore.setAutoBritishMode(this);
+                    RamblerTtsAudioSynthesizer.prewarmAsync(
+                            this, PromptConfigStore.resolveActivePrompt(this).instruction);
                     renderContent();
                 });
 
@@ -141,6 +171,7 @@ public final class AiRewriteSettingsActivity extends Activity {
                     positionFor(idx++, totalPromptCards),
                     () -> {
                         PromptConfigStore.setRamblerPromptMode(this, rp.id);
+                        RamblerTtsAudioSynthesizer.prewarmAsync(this, rp.instruction);
                         renderContent();
                     });
         }
@@ -210,7 +241,7 @@ public final class AiRewriteSettingsActivity extends Activity {
                 });
     }
 
-    private void addInfoHeroCard(PromptConfigStore.ActivePrompt active) {
+    private void addInfoHeroCard(PromptConfigStore.ActivePrompt active, String backend) {
         int dp14 = AiRewriteTheme.dp(this, 14);
         int dp16 = AiRewriteTheme.dp(this, 16);
 
@@ -247,7 +278,7 @@ public final class AiRewriteSettingsActivity extends Activity {
             default -> "Source: Built-in British English prompt (add a 'British' prompt in Rambler AI Write to sync automatically)";
         };
         TextView srcView = new TextView(this);
-        srcView.setText(sourceDesc);
+        srcView.setText("Engine: " + PromptConfigStore.backendLabel(backend) + "\n" + sourceDesc);
         srcView.setTextColor(palette.secondary);
         srcView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         LinearLayout.LayoutParams srcLp = new LinearLayout.LayoutParams(
@@ -507,6 +538,7 @@ public final class AiRewriteSettingsActivity extends Activity {
                         return;
                     }
                     PromptConfigStore.setCustomPromptMode(this, text);
+                    RamblerTtsAudioSynthesizer.prewarmAsync(this, text);
                     renderContent();
                 })
                 .setNegativeButton("Cancel", null)

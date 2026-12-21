@@ -111,13 +111,17 @@ val oneTapAiRewritePatch = bytecodePatch(
     execute {
         val imeTargets = AiRewriteDynamicResolver.resolveImeLifecycleTargets(this)
         val genAiTargets = AiRewriteDynamicResolver.resolveGenAiTargets(this)
+        val ramblerS3Targets = AiRewriteDynamicResolver.resolveRamblerS3Targets(
+            this,
+            "L${genAiTargets.immutableListClass.replace('.', '/')};",
+        )
         val appTargets = AiRewriteDynamicResolver.resolveAppStartupTargets(this)
 
         installImeLifecycleHooks(imeTargets)
         if (appTargets != null) {
             installAppStartupHook(appTargets)
         }
-        rewriteDynamicConfigClinit(genAiTargets)
+        rewriteDynamicConfigClinit(genAiTargets, ramblerS3Targets)
     }
 }
 
@@ -244,7 +248,10 @@ private fun wrapInstanceMethod(
 }
 
 context(context: BytecodePatchContext)
-private fun rewriteDynamicConfigClinit(targets: GenAiTargets) {
+private fun rewriteDynamicConfigClinit(
+    targets: GenAiTargets,
+    ramblerTargets: RamblerS3Targets,
+) {
     val configClass = runCatching { context.mutableClassDefBy(DYNAMIC_CONFIG_TYPE) }.getOrNull()
         ?: throw PatchException("Missing $DYNAMIC_CONFIG_TYPE in extension")
 
@@ -275,11 +282,46 @@ private fun rewriteDynamicConfigClinit(targets: GenAiTargets) {
     putStr("GENAI_MESSAGE_TEXT_FACTORY", targets.messageTextFactory)
     putStr("IMMUTABLE_LIST_CLASS", targets.immutableListClass)
     putStr("IMMUTABLE_LIST_OF_METHOD", targets.immutableListOfMethod)
+    putStr("IMMUTABLE_LIST_COPY_METHOD", ramblerTargets.immutableListCopyMethod)
     putStr("RESPONSE_CLASS", targets.responseClass)
     putStr("RESPONSE_TEXT_FIELD", targets.responseTextField)
     putStr("RESPONSE_STATUS_FIELD", targets.responseStatusField)
     putStr("NATIVE_PROMPTER_CLASS", targets.nativePrompterClass)
     putStr("NATIVE_PARSE_DRAFTS_METHOD", targets.nativeParseDraftsMethod)
+
+    putStr("S3_NETWORK_RECOGNIZER_CLASS", ramblerTargets.networkRecognizerClass)
+    putStr("S3_START_LISTENING_METHOD", ramblerTargets.startListeningMethod)
+    putStr("S3_CANCEL_METHOD", ramblerTargets.cancelMethod)
+    putStr("S3_RECOGNITION_PARAMS_CLASS", ramblerTargets.recognitionParamsClass)
+    putStr("S3_HEADER_PRODUCER_INTF", ramblerTargets.headerProducerIntf)
+    putStr("S3_HEADER_MUTATOR_CLASS", ramblerTargets.headerMutatorClass)
+    putStr("S3_CALLBACK_INTERFACE", ramblerTargets.callbackInterface)
+    putStr("S3_AUDIO_DUMPER_CLASS", ramblerTargets.audioDumperClass)
+    putStr("S3_AUDIO_HELPER_CLASS", ramblerTargets.audioHelperClass)
+    putStr("S3_SESSION_PARAMS_CLASS", ramblerTargets.sessionParamsClass)
+    putStr("S3_FALLBACK_REASON_ENUM", ramblerTargets.fallbackReasonEnum)
+    putStr("LANGUAGE_TAG_CLASS", ramblerTargets.languageTagClass)
+    putStr("LANGUAGE_TAG_FROM_LOCALE_METHOD", ramblerTargets.languageTagFromLocaleMethod)
+    putStr("SURROUNDING_TEXT_CLASS", ramblerTargets.surroundingTextClass)
+    putStr("SURROUNDING_TEXT_OF_METHOD", ramblerTargets.surroundingTextOfMethod)
+    putStr("FUTURES_CLASS", ramblerTargets.futuresClass)
+    putStr("FUTURES_IMMEDIATE_METHOD", ramblerTargets.futuresImmediateMethod)
+    putStr("S3_CALLBACK_ON_RESULTS_METHOD", ramblerTargets.onResultsMethod)
+    putStr("S3_CALLBACK_ON_PARTIALS_METHOD", ramblerTargets.onPartialsMethod)
+    putStr("S3_CALLBACK_ON_ERROR_METHOD", ramblerTargets.onErrorMethod)
+    putStr("S3_CALLBACK_ON_FINISHED_METHOD", ramblerTargets.onFinishedMethod)
+    putStr("S3_CALLBACK_ON_TERMINATED_METHOD", ramblerTargets.onTerminatedMethod)
+    putStr("SPAN_CLASS", ramblerTargets.spanClass)
+    putStr("SPAN_TEXT_FIELD", ramblerTargets.spanTextField)
+    putStr("SPAN_IS_FINAL_FIELD", ramblerTargets.spanIsFinalField)
+    putStr("SPAN_VOICE_ACTION_FIELD", ramblerTargets.spanVoiceActionField)
+    putStr("VOICE_ACTION_CLASS", ramblerTargets.voiceActionClass)
+    putStr("VOICE_ACTION_INTENT_FIELD", ramblerTargets.voiceActionIntentField)
+    putStr("VOICE_ACTION_EDITED_TEXT_FIELD", ramblerTargets.voiceActionEditedTextField)
+    putStr("EDITED_TEXT_CLASS", ramblerTargets.editedTextClass)
+    putStr("EDITED_TEXT_BEFORE_FIELD", ramblerTargets.editedTextBeforeField)
+    putStr("EDITED_TEXT_TARGET_FIELD", ramblerTargets.editedTextTargetField)
+    putStr("EDITED_TEXT_AFTER_FIELD", ramblerTargets.editedTextAfterField)
     sb.appendLine("return-void")
 
     clinit.addInstructions(0, sb.toString().trimIndent())

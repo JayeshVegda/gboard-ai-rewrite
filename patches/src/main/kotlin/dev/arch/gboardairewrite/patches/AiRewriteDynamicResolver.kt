@@ -51,6 +51,43 @@ internal data class GenAiTargets(
     val nativeParseDraftsMethod: String,
 )
 
+internal data class RamblerS3Targets(
+    val networkRecognizerClass: String,
+    val startListeningMethod: String,
+    val cancelMethod: String,
+    val recognitionParamsClass: String,
+    val headerProducerIntf: String,
+    val headerMutatorClass: String,
+    val callbackInterface: String,
+    val audioDumperClass: String,
+    val audioHelperClass: String,
+    val sessionParamsClass: String,
+    val fallbackReasonEnum: String,
+    val languageTagClass: String,
+    val languageTagFromLocaleMethod: String,
+    val surroundingTextClass: String,
+    val surroundingTextOfMethod: String,
+    val immutableListCopyMethod: String,
+    val futuresClass: String,
+    val futuresImmediateMethod: String,
+    val onResultsMethod: String,
+    val onPartialsMethod: String,
+    val onErrorMethod: String,
+    val onFinishedMethod: String,
+    val onTerminatedMethod: String,
+    val spanClass: String,
+    val spanTextField: String,
+    val spanIsFinalField: String,
+    val spanVoiceActionField: String,
+    val voiceActionClass: String,
+    val voiceActionIntentField: String,
+    val voiceActionEditedTextField: String,
+    val editedTextClass: String,
+    val editedTextBeforeField: String,
+    val editedTextTargetField: String,
+    val editedTextAfterField: String,
+)
+
 internal object AiRewriteDynamicResolver {
     private const val INPUT_METHOD_SERVICE_TYPE = "Landroid/inputmethodservice/InputMethodService;"
     private const val HILT_LATIN_APP_TYPE =
@@ -343,6 +380,321 @@ internal object AiRewriteDynamicResolver {
             responseStatusField = responseStatusField,
             nativePrompterClass = descriptorToJavaName(CONVERSATIONAL_PROMPTER_TYPE),
             nativeParseDraftsMethod = parseDraftsMethod,
+        )
+    }
+
+    fun resolveRamblerS3Targets(
+        context: BytecodePatchContext,
+        immutableListDescriptor: String,
+    ): RamblerS3Targets {
+        // 1. NetworkSpeechRecognizer (iny)
+        var recognizerCls: ClassDef? = null
+        var recognizerCtor: Method? = null
+        context.classDefForEach { cls ->
+            if (recognizerCls != null) return@classDefForEach
+            if (!cls.containsString("com/google/android/apps/inputmethod/libs/news3/recognition/NetworkSpeechRecognizer")) {
+                return@classDefForEach
+            }
+            val ctor = cls.methods.firstOrNull { m ->
+                m.name == "<init>" &&
+                    m.parameterTypes.size == 7 &&
+                    m.parameterTypes[0].toString() == CONTEXT_TYPE &&
+                    m.parameterTypes[6].toString() == "Ljava/util/function/Supplier;"
+            }
+            if (ctor != null) {
+                recognizerCls = cls
+                recognizerCtor = ctor
+            }
+        }
+        val inyCls = recognizerCls
+            ?: throw PatchException("Could not locate NetworkSpeechRecognizer (iny)")
+        val inyCtor = recognizerCtor!!
+
+        val iomDesc = inyCtor.parameterTypes[2].toString()
+        val ioeDesc = inyCtor.parameterTypes[3].toString()
+        val inoDesc = inyCtor.parameterTypes[4].toString()
+        val tliDesc = inyCtor.parameterTypes[5].toString()
+
+        // 2. startListening(InputStream, int, kpp, OutputStream, OutputStream) & synchronized cancel(Exception)
+        val startListening = inyCls.methods.firstOrNull { m ->
+            m.parameterTypes.size == 5 &&
+                m.parameterTypes[0].toString() == "Ljava/io/InputStream;" &&
+                m.parameterTypes[1].toString() == "I" &&
+                m.parameterTypes[3].toString() == "Ljava/io/OutputStream;" &&
+                m.parameterTypes[4].toString() == "Ljava/io/OutputStream;" &&
+                m.returnType == "V"
+        } ?: throw PatchException("Could not locate NetworkSpeechRecognizer startListening method")
+        val kppDesc = startListening.parameterTypes[2].toString()
+
+        val cancelMethod = inyCls.methods.firstOrNull { m ->
+            AccessFlags.DECLARED_SYNCHRONIZED.isSet(m.accessFlags) &&
+                m.parameterTypes.map { it.toString() } == listOf("Ljava/lang/Exception;") &&
+                m.returnType == "V"
+        } ?: inyCls.methods.firstOrNull { m ->
+            m.parameterTypes.map { it.toString() } == listOf("Ljava/lang/Exception;") &&
+                m.returnType == "V"
+        } ?: throw PatchException("Could not locate NetworkSpeechRecognizer cancel(Exception)")
+
+        // 3. Header mutator (kup implementing ioe with <init>(Context, ktt))
+        var headerMutatorDesc: String? = null
+        var kttDesc: String? = null
+        context.classDefForEach { cls ->
+            if (headerMutatorDesc != null) return@classDefForEach
+            if (!cls.interfaces.contains(ioeDesc)) return@classDefForEach
+            val ctor = cls.methods.firstOrNull { m ->
+                m.name == "<init>" &&
+                    m.parameterTypes.size == 2 &&
+                    m.parameterTypes[0].toString() == CONTEXT_TYPE
+            }
+            if (ctor != null) {
+                headerMutatorDesc = cls.type
+                kttDesc = ctor.parameterTypes[1].toString()
+            }
+        }
+        val kupDesc = headerMutatorDesc
+            ?: throw PatchException("Could not locate S3 header mutator implementing $ioeDesc")
+        val resolvedKttDesc = kttDesc!!
+        val kttDef = context.classDefByOrNull(resolvedKttDesc)
+            ?: throw PatchException("Missing ktt class $resolvedKttDesc")
+        val kttCtor = kttDef.methods.firstOrNull { m ->
+            m.name == "<init>" && m.parameterTypes.size == 14
+        } ?: throw PatchException("Could not resolve 14-arg constructor on $resolvedKttDesc")
+
+        val skwDesc = kttCtor.parameterTypes[0].toString()
+        val pgoDesc = kttCtor.parameterTypes[4].toString()
+        val ktsDesc = kttCtor.parameterTypes[9].toString()
+
+        val skwDef = context.classDefByOrNull(skwDesc)
+            ?: throw PatchException("Missing LanguageTag class $skwDesc")
+        val skwFromLocale = skwDef.methods.firstOrNull { m ->
+            AccessFlags.STATIC.isSet(m.accessFlags) &&
+                AccessFlags.PUBLIC.isSet(m.accessFlags) &&
+                m.parameterTypes.map { it.toString() } == listOf("Ljava/util/Locale;") &&
+                m.returnType == skwDesc
+        }?.name ?: throw PatchException("Missing $skwDesc.fromLocale(Locale)")
+
+        val pgoDef = context.classDefByOrNull(pgoDesc)
+            ?: throw PatchException("Missing SurroundingText class $pgoDesc")
+        val pgoOf = pgoDef.methods.firstOrNull { m ->
+            AccessFlags.STATIC.isSet(m.accessFlags) &&
+                AccessFlags.PUBLIC.isSet(m.accessFlags) &&
+                m.parameterTypes.map { it.toString() } == listOf("Ljava/lang/CharSequence;", "I") &&
+                m.returnType == pgoDesc
+        }?.name ?: throw PatchException("Missing $pgoDesc.of(CharSequence, int)")
+
+        val listClassDef = context.classDefByOrNull(immutableListDescriptor)
+            ?: throw PatchException("Missing ImmutableList $immutableListDescriptor")
+        val listCopyMethod = listClassDef.methods.firstOrNull { m ->
+            AccessFlags.STATIC.isSet(m.accessFlags) &&
+                AccessFlags.PUBLIC.isSet(m.accessFlags) &&
+                m.parameterTypes.map { it.toString() } == listOf("Ljava/util/Collection;") &&
+                m.returnType == immutableListDescriptor
+        }?.name ?: throw PatchException("Missing $immutableListDescriptor.copyOf(Collection)")
+
+        // 4. ListenableFuture immediateFuture (xku.ai)
+        val supplierUserMethod = inyCls.methods.firstOrNull { m ->
+            m.parameterTypes.isEmpty() &&
+                m.returnType.startsWith("L") &&
+                m.implementation?.instructions?.any { insn ->
+                    val ref = insn.ref<MethodReference>() ?: return@any false
+                    (insn.opcode == Opcode.INVOKE_STATIC || insn.opcode == Opcode.INVOKE_STATIC_RANGE) &&
+                        ref.parameterTypes.size >= 4 &&
+                        ref.parameterTypes[0].toString() == m.returnType &&
+                        ref.parameterTypes[1].toString() == "J" &&
+                        ref.parameterTypes[2].toString() == "Ljava/util/concurrent/TimeUnit;"
+                } == true
+        } ?: throw PatchException("Could not locate ListenableFuture helper caller on NetworkSpeechRecognizer")
+        val ycbDesc = supplierUserMethod.returnType
+        val timeoutCallClass = supplierUserMethod.implementation!!.instructions.firstNotNullOfOrNull { insn ->
+            if (insn.opcode != Opcode.INVOKE_STATIC && insn.opcode != Opcode.INVOKE_STATIC_RANGE) {
+                return@firstNotNullOfOrNull null
+            }
+            val ref = insn.ref<MethodReference>() ?: return@firstNotNullOfOrNull null
+            if (ref.parameterTypes.size >= 4 &&
+                ref.parameterTypes[0].toString() == ycbDesc &&
+                ref.parameterTypes[1].toString() == "J" &&
+                ref.parameterTypes[2].toString() == "Ljava/util/concurrent/TimeUnit;"
+            ) {
+                ref.definingClass
+            } else {
+                null
+            }
+        } ?: throw PatchException("Could not resolve Futures class from ${inyCls.type}.${supplierUserMethod.name}")
+        val xkuDef = context.classDefByOrNull(timeoutCallClass)
+            ?: throw PatchException("Missing Futures class $timeoutCallClass")
+        val immediateMethod = xkuDef.methods.firstOrNull { m ->
+            AccessFlags.STATIC.isSet(m.accessFlags) &&
+                AccessFlags.PUBLIC.isSet(m.accessFlags) &&
+                m.parameterTypes.map { it.toString() } == listOf("Ljava/lang/Object;") &&
+                m.returnType == ycbDesc
+        }?.name ?: throw PatchException("Could not resolve $timeoutCallClass.immediateFuture(Object)")
+
+        // 5. SpeechRecognizerListener (kuq) implementing ino
+        var kuqCls: ClassDef? = null
+        context.classDefForEach { cls ->
+            if (kuqCls != null) return@classDefForEach
+            if (cls.interfaces.contains(inoDesc) &&
+                cls.containsString("com/google/android/apps/inputmethod/libs/voiceime/news3/SpeechRecognizerListener")
+            ) {
+                kuqCls = cls
+            }
+        }
+        val listenerImpl = kuqCls
+            ?: throw PatchException("Could not locate SpeechRecognizerListener implementing $inoDesc")
+
+        val onResultsName = listenerImpl.methods.firstOrNull { m ->
+            m.parameterTypes.map { it.toString() } == listOf(immutableListDescriptor) &&
+                m.containsString("onResult [news3]")
+        }?.name ?: throw PatchException("Missing onResults on ${listenerImpl.type}")
+        val onPartialsName = listenerImpl.methods.firstOrNull { m ->
+            m.parameterTypes.map { it.toString() } == listOf(immutableListDescriptor) &&
+                m.containsString("onPartialResults [news3]")
+        }?.name ?: throw PatchException("Missing onPartialResults on ${listenerImpl.type}")
+        val onErrorName = listenerImpl.methods.firstOrNull { m ->
+            m.parameterTypes.map { it.toString() } == listOf("Ljava/lang/Throwable;")
+        }?.name ?: throw PatchException("Missing onError on ${listenerImpl.type}")
+        val onFinishedName = listenerImpl.methods.firstOrNull { m ->
+            m.parameterTypes.isEmpty() && m.containsString("onRecognitionFinished [news3]")
+        }?.name ?: throw PatchException("Missing onRecognitionFinished on ${listenerImpl.type}")
+        val onTerminatedName = listenerImpl.methods.firstOrNull { m ->
+            m.parameterTypes.isEmpty() && m.containsString("onRecognitionTerminated [newS3]")
+        }?.name ?: throw PatchException("Missing onRecognitionTerminated on ${listenerImpl.type}")
+
+        // 6. abib (Span), abia (VoiceAction), abiz (EditedSurroundingText)
+        var onVoiceTextMethod: Method? = null
+        context.classDefForEach { cls ->
+            if (onVoiceTextMethod != null) return@classDefForEach
+            val found = cls.methods.firstOrNull { m ->
+                m.containsString("Expected exactly 1 finalized span, but found %d spans.")
+            }
+            if (found != null) {
+                onVoiceTextMethod = found
+            }
+        }
+        val voiceTextImpl = onVoiceTextMethod?.implementation?.instructions?.toList()
+            ?: throw PatchException("Could not locate AgenticDictation onVoiceText method")
+
+        val spanDesc = voiceTextImpl.firstNotNullOfOrNull { insn ->
+            if (insn.opcode != Opcode.IGET_BOOLEAN && insn.opcode != Opcode.IGET_OBJECT) {
+                return@firstNotNullOfOrNull null
+            }
+            val ref = insn.ref<FieldReference>() ?: return@firstNotNullOfOrNull null
+            if (ref.definingClass.startsWith("Ljava/")) return@firstNotNullOfOrNull null
+            val candidate = context.classDefByOrNull(ref.definingClass) ?: return@firstNotNullOfOrNull null
+            if (candidate.instanceFields.count { it.type == STRING_TYPE } >= 2 &&
+                candidate.instanceFields.count { it.type == "Z" } >= 3 &&
+                candidate.containsString("af;u;i;e;j;g;k") ||
+                // Proto schema has 2 Strings + 3 booleans + double + list + VoiceAction
+                (candidate.instanceFields.count { it.type == "D" } == 1 &&
+                    candidate.instanceFields.count { it.type == STRING_TYPE } == 2 &&
+                    candidate.instanceFields.count { it.type == "Z" } == 3)
+            ) {
+                ref.definingClass
+            } else {
+                null
+            }
+        } ?: throw PatchException("Could not resolve FinalizedSpan (abib) class")
+
+        val isFinalField = voiceTextImpl.firstNotNullOfOrNull { insn ->
+            if (insn.opcode != Opcode.IGET_BOOLEAN) return@firstNotNullOfOrNull null
+            val ref = insn.ref<FieldReference>() ?: return@firstNotNullOfOrNull null
+            if (ref.definingClass == spanDesc) ref.name else null
+        } ?: throw PatchException("Could not resolve isFinal field on $spanDesc")
+
+        val spanTextField = voiceTextImpl.firstNotNullOfOrNull { insn ->
+            if (insn.opcode != Opcode.IGET_OBJECT) return@firstNotNullOfOrNull null
+            val ref = insn.ref<FieldReference>() ?: return@firstNotNullOfOrNull null
+            if (ref.definingClass == spanDesc && ref.type == STRING_TYPE) ref.name else null
+        } ?: throw PatchException("Could not resolve text field on $spanDesc")
+
+        var voiceActionDesc: String? = null
+        var spanVoiceActionField: String? = null
+        var voiceActionIntentField: String? = null
+        for (insn in voiceTextImpl) {
+            if (insn.opcode == Opcode.IGET_OBJECT) {
+                val ref = insn.ref<FieldReference>() ?: continue
+                if (ref.definingClass == spanDesc &&
+                    ref.type.startsWith("L") &&
+                    ref.type != STRING_TYPE
+                ) {
+                    val fDef = context.classDefByOrNull(ref.type) ?: continue
+                    // VoiceAction (abia) has 1 String field (full transcript), int intent, and EditedText field
+                    val strCount = fDef.instanceFields.count { it.type == STRING_TYPE }
+                    val intCount = fDef.instanceFields.count { it.type == "I" }
+                    val objFields = fDef.instanceFields.filter {
+                        it.type.startsWith("L") && it.type != STRING_TYPE
+                    }
+                    if (strCount == 1 && intCount == 2 && objFields.size == 1) {
+                        spanVoiceActionField = ref.name
+                        voiceActionDesc = ref.type
+                        break
+                    }
+                }
+            }
+        }
+        val resolvedActionDesc = voiceActionDesc
+            ?: throw PatchException("Could not resolve VoiceAction (abia) field on $spanDesc")
+        val actionDef = context.classDefByOrNull(resolvedActionDesc)!!
+
+        // In fiu.j, the intent int field (not bitmask) is passed before "Voice action: user_intent=%s"
+        for (insn in voiceTextImpl) {
+            if (insn.opcode == Opcode.IGET) {
+                val ref = insn.ref<FieldReference>() ?: continue
+                if (ref.definingClass == resolvedActionDesc && ref.type == "I") {
+                    voiceActionIntentField = ref.name
+                    break
+                }
+            }
+        }
+        val resolvedIntentField = voiceActionIntentField
+            ?: actionDef.instanceFields.last { it.type == "I" }.name
+
+        val editedTextField = actionDef.instanceFields.first {
+            it.type.startsWith("L") && it.type != STRING_TYPE
+        }
+        val editedDesc = editedTextField.type
+        val editedDef = context.classDefByOrNull(editedDesc)
+            ?: throw PatchException("Missing EditedText class $editedDesc")
+        val editedStrFields = editedDef.instanceFields.filter { it.type == STRING_TYPE }
+        if (editedStrFields.size < 3) {
+            throw PatchException("Expected >=3 String fields on $editedDesc, found ${editedStrFields.size}")
+        }
+
+        return RamblerS3Targets(
+            networkRecognizerClass = descriptorToJavaName(inyCls.type),
+            startListeningMethod = startListening.name,
+            cancelMethod = cancelMethod.name,
+            recognitionParamsClass = descriptorToJavaName(iomDesc),
+            headerProducerIntf = descriptorToJavaName(ioeDesc),
+            headerMutatorClass = descriptorToJavaName(kupDesc),
+            callbackInterface = descriptorToJavaName(inoDesc),
+            audioDumperClass = descriptorToJavaName(tliDesc),
+            audioHelperClass = descriptorToJavaName(kppDesc),
+            sessionParamsClass = descriptorToJavaName(resolvedKttDesc),
+            fallbackReasonEnum = descriptorToJavaName(ktsDesc),
+            languageTagClass = descriptorToJavaName(skwDesc),
+            languageTagFromLocaleMethod = skwFromLocale,
+            surroundingTextClass = descriptorToJavaName(pgoDesc),
+            surroundingTextOfMethod = pgoOf,
+            immutableListCopyMethod = listCopyMethod,
+            futuresClass = descriptorToJavaName(timeoutCallClass),
+            futuresImmediateMethod = immediateMethod,
+            onResultsMethod = onResultsName,
+            onPartialsMethod = onPartialsName,
+            onErrorMethod = onErrorName,
+            onFinishedMethod = onFinishedName,
+            onTerminatedMethod = onTerminatedName,
+            spanClass = descriptorToJavaName(spanDesc),
+            spanTextField = spanTextField,
+            spanIsFinalField = isFinalField,
+            spanVoiceActionField = spanVoiceActionField!!,
+            voiceActionClass = descriptorToJavaName(resolvedActionDesc),
+            voiceActionIntentField = resolvedIntentField,
+            voiceActionEditedTextField = editedTextField.name,
+            editedTextClass = descriptorToJavaName(editedDesc),
+            editedTextBeforeField = editedStrFields[0].name,
+            editedTextTargetField = editedStrFields[1].name,
+            editedTextAfterField = editedStrFields[2].name,
         )
     }
 

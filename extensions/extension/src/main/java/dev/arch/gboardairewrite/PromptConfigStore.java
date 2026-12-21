@@ -28,9 +28,13 @@ public final class PromptConfigStore {
     public static final String PREF_KEY_MODE = "pref_rewrite_prompt_mode";
     public static final String PREF_KEY_RAMBLER_PROMPT_ID = "pref_rewrite_rambler_prompt_id";
     public static final String PREF_KEY_CUSTOM_PROMPT = "pref_rewrite_custom_prompt";
+    public static final String PREF_KEY_REWRITE_BACKEND = "pref_rewrite_backend";
     public static final String PREF_KEY_REWRITE_STYLE = "pref_rewrite_style";
     public static final String PREF_KEY_AUTO_SEND_MODE = "pref_rewrite_auto_send_mode";
     public static final String PREF_KEY_LAST_ACTIVE_SEND_MODE = "pref_rewrite_last_active_send_mode";
+
+    public static final String BACKEND_RAMBLER_TTS = "rambler_tts";
+    public static final String BACKEND_WRITING_TOOLS = "writing_tools";
 
     public static final String RAMBLER_PREF_FILE = "rambler_enhancements_prefs";
     public static final String RAMBLER_KEY_SAVED_PROMPTS = "pref_rambler_ai_write_saved_prompts_v1";
@@ -308,6 +312,38 @@ public final class PromptConfigStore {
             return custom;
         }
         return resolveActivePrompt(context).instruction;
+    }
+
+    public static String readRewriteBackend(Context context) {
+        SharedPreferences prefs = ownPrefs(context);
+        if (prefs == null) {
+            return BACKEND_RAMBLER_TTS;
+        }
+        return normalizeRewriteBackend(
+                prefs.getString(PREF_KEY_REWRITE_BACKEND, BACKEND_RAMBLER_TTS));
+    }
+
+    public static boolean writeRewriteBackend(Context context, String backend) {
+        final String norm = normalizeRewriteBackend(backend);
+        return commitOwnPref(context, e -> e.putString(PREF_KEY_REWRITE_BACKEND, norm));
+    }
+
+    public static String normalizeRewriteBackend(String raw) {
+        if (raw == null) {
+            return BACKEND_RAMBLER_TTS;
+        }
+        String norm = raw.trim().toLowerCase(Locale.US);
+        if (BACKEND_WRITING_TOOLS.equals(norm)) {
+            return BACKEND_WRITING_TOOLS;
+        }
+        return BACKEND_RAMBLER_TTS;
+    }
+
+    public static String backendLabel(String backend) {
+        if (BACKEND_WRITING_TOOLS.equals(normalizeRewriteBackend(backend))) {
+            return "Google Writing Tools (Fast)";
+        }
+        return "Rambler Gemini v3 (TTS)";
     }
 
     public static String readAutoSendMode(Context context) {

@@ -48,6 +48,7 @@ public final class NativeRewriteBridge {
     }
 
     public static void cancelInFlight() {
+        RamblerS3RewriteClient.cancelInFlight();
         Future<?> future = IN_FLIGHT_FUTURE.getAndSet(null);
         if (future != null && !future.isDone()) {
             try {
@@ -71,13 +72,39 @@ public final class NativeRewriteBridge {
         final Context appContext = context.getApplicationContext() != null
                 ? context.getApplicationContext()
                 : context;
+        final String backend = PromptConfigStore.readRewriteBackend(appContext);
         final String style = PromptConfigStore.readRewriteStyle(appContext);
         final String instrPreview = instruction == null ? "" : instruction.trim();
-        Log.i(TAG, "Executing AI Rewrite: style=" + style
+        Log.i(TAG, "Executing AI Rewrite: backend=" + backend
+                + " style=" + style
                 + " instrLen=" + instrPreview.length()
                 + " instr=" + (instrPreview.length() > 64
                         ? instrPreview.substring(0, 64) + "..."
                         : instrPreview));
+
+        if (PromptConfigStore.BACKEND_RAMBLER_TTS.equals(backend)) {
+            boolean started = RamblerS3RewriteClient.executeRewrite(
+                    appContext,
+                    snapshot,
+                    instruction,
+                    callback,
+                    () -> executeWritingToolsRewrite(
+                            appContext, snapshot, instruction, style, callback));
+            if (started) {
+                return;
+            }
+            Log.w(TAG, "Rambler S3 unavailable; falling back to Google Writing Tools");
+        }
+
+        executeWritingToolsRewrite(appContext, snapshot, instruction, style, callback);
+    }
+
+    private static void executeWritingToolsRewrite(
+            Context appContext,
+            AiRewriteSessionManager.TextSnapshot snapshot,
+            String instruction,
+            String style,
+            RewriteCallback callback) {
         final String formattedPrompt = PromptBuilder.buildRewritePrompt(
                 snapshot.fullText, instruction, style);
 
@@ -146,17 +173,7 @@ public final class NativeRewriteBridge {
                     return;
                 }
 
-                MAIN_HANDLER.post(() -> {
-                    if (!AiRewriteSessionManager.isSnapshotStillValid(snapshot)) {
-                        callback.onCancelled();
-                        return;
-                    }
-                    try {
-                        callback.onSuccess(rewritten);
-                    } finally {
-                        AiRewriteSessionManager.clearActiveRequest(snapshot.requestId);
-                    }
-                });
+                postSuccess(snapshot, callback, rewritten);
             } catch (InterruptedException err) {
                 Thread.currentThread().interrupt();
                 postCancelled(callback);
@@ -186,7 +203,24 @@ public final class NativeRewriteBridge {
         });
     }
 
-    private static void postError(
+    static void postSuccess(
+            AiRewriteSessionManager.TextSnapshot snapshot,
+            RewriteCallback callback,
+            String rewritten) {
+        MAIN_HANDLER.post(() -> {
+            if (!AiRewriteSessionManager.isSnapshotStillValid(snapshot)) {
+                callback.onCancelled();
+                return;
+            }
+            try {
+                callback.onSuccess(rewritten);
+            } finally {
+                AiRewriteSessionManager.clearActiveRequest(snapshot.requestId);
+            }
+        });
+    }
+
+    static void postError(
             AiRewriteSessionManager.TextSnapshot snapshot,
             RewriteCallback callback,
             String message) {
@@ -196,7 +230,7 @@ public final class NativeRewriteBridge {
         });
     }
 
-    private static void postCancelled(RewriteCallback callback) {
+    static void postCancelled(RewriteCallback callback) {
         MAIN_HANDLER.post(callback::onCancelled);
     }
 
