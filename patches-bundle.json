@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-21T13:05:00",
-  "description": "Adds a permanent one-tap ✨ AI Rewrite button beside Gboard's microphone icon using Google's native AI Rewrite backend and your saved British English or custom prompt, plus optional Auto-Send / Hit Enter.",
-  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.1/patches-1.0.1.mpp",
+  "created_at": "2026-12-21T13:28:00",
+  "description": "v1.0.2: Fixed ✨ button visibility in English-only headers, fixed Rambler saved prompt sync & added stronger British rephrasing, added Material You Settings Hub (accessible inside GboardWu Patches & Rambler Enhancements) with master button toggle & Auto-Send toggles.",
+  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.2/patches-1.0.2.mpp",
   "signature_download_url": "",
-  "version": "1.0.1"
+  "version": "1.0.2"
 }

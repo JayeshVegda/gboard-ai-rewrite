@@ -71,7 +71,9 @@ public final class NativeRewriteBridge {
         final Context appContext = context.getApplicationContext() != null
                 ? context.getApplicationContext()
                 : context;
-        final String formattedPrompt = PromptBuilder.buildRewritePrompt(snapshot.fullText, instruction);
+        final String style = PromptConfigStore.readRewriteStyle(appContext);
+        final String formattedPrompt = PromptBuilder.buildRewritePrompt(
+                snapshot.fullText, instruction, style);
 
         EXECUTOR.execute(() -> {
             Future<?> rpcFuture = null;

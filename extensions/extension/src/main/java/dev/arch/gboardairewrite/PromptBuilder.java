@@ -10,18 +10,19 @@ import java.util.regex.Pattern;
 public final class PromptBuilder {
     public static final int MAX_INPUT_CHARS = 5500;
 
-    private static final String COMPACT_V10_HEADER =
-            "# Mission\n"
-                    + "You are Gboard Writing Tools. Follow the user's <INSTRUCTION> to rewrite <CURRENT_DRAFT>. Never chat or explain.\n"
-                    + "\n"
-                    + "# Rules\n"
-                    + "* Execute <INSTRUCTION> on <CURRENT_DRAFT>: edit, proofread, rephrase, change tone, or convert dialect as requested.\n"
-                    + "* Preserve the core meaning, facts, formatting, and line breaks of <CURRENT_DRAFT> unless <INSTRUCTION> asks to change them.\n"
-                    + "* Output ONLY these two XML tags and nothing else (never repeat <CONTEXT>, <CURRENT_DRAFT>, <INSTRUCTION>, or <EXAMPLE>):\n"
+    private static final String HEADER_COMMON_FOOTER =
+            "<EXAMPLE>\n"
+                    + "<CONTEXT>\n"
+                    + "<CURRENT_DRAFT>\n"
+                    + "Hey, can you shoot me the info ASAP? I wanna check it before noon.\n"
+                    + "</CURRENT_DRAFT>\n"
+                    + "</CONTEXT>\n"
+                    + "<INSTRUCTION>Rephrase into natural British English.</INSTRUCTION>\n"
+                    + "Your output:\n"
                     + "<INSTRUCTION_CLASS>MODIFICATION</INSTRUCTION_CLASS>\n"
-                    + "<DRAFT>your result here</DRAFT>\n"
+                    + "<DRAFT>Hi there, could you please send over those details as soon as possible? I'd like to have a look before midday.</DRAFT>\n"
+                    + "</EXAMPLE>\n"
                     + "\n"
-                    + "## Examples\n"
                     + "<EXAMPLE>\n"
                     + "<CONTEXT>\n"
                     + "<CURRENT_DRAFT>\n"
@@ -36,6 +37,47 @@ public final class PromptBuilder {
                     + "\n"
                     + "---\n"
                     + "## User's Current Request: Context Information\n";
+
+    private static final String COMPACT_REPHRASE_HEADER =
+            "# Mission\n"
+                    + "You are Gboard Writing Tools. Thoroughly follow <INSTRUCTION> to rewrite and restyle <CURRENT_DRAFT>. Never chat or explain.\n"
+                    + "\n"
+                    + "# Rules\n"
+                    + "* Actively rephrase wording, phrasing, dialect, and tone to match <INSTRUCTION>—do not settle for minimal grammar edits when a style or dialect change is requested.\n"
+                    + "* Keep core facts and intent intact, while improving clarity, natural flow, and idiomatic expression.\n"
+                    + "* Output ONLY these two XML tags and nothing else (never repeat <CONTEXT>, <CURRENT_DRAFT>, <INSTRUCTION>, or <EXAMPLE>):\n"
+                    + "<INSTRUCTION_CLASS>MODIFICATION</INSTRUCTION_CLASS>\n"
+                    + "<DRAFT>your result here</DRAFT>\n"
+                    + "\n"
+                    + "## Examples\n"
+                    + HEADER_COMMON_FOOTER;
+
+    private static final String COMPACT_BALANCED_HEADER =
+            "# Mission\n"
+                    + "You are Gboard Writing Tools. Follow the user's <INSTRUCTION> to rewrite <CURRENT_DRAFT>. Never chat or explain.\n"
+                    + "\n"
+                    + "# Rules\n"
+                    + "* Execute <INSTRUCTION> cleanly on <CURRENT_DRAFT>: rephrase phrasing, adapt dialect/tone, and polish grammar.\n"
+                    + "* Keep original meaning and structure while making the text read naturally.\n"
+                    + "* Output ONLY these two XML tags and nothing else:\n"
+                    + "<INSTRUCTION_CLASS>MODIFICATION</INSTRUCTION_CLASS>\n"
+                    + "<DRAFT>your result here</DRAFT>\n"
+                    + "\n"
+                    + "## Examples\n"
+                    + HEADER_COMMON_FOOTER;
+
+    private static final String COMPACT_LIGHT_HEADER =
+            "# Mission\n"
+                    + "You are Gboard Writing Tools. Lightly apply <INSTRUCTION> to <CURRENT_DRAFT>. Never chat or explain.\n"
+                    + "\n"
+                    + "# Rules\n"
+                    + "* Apply <INSTRUCTION> conservatively, preserving original wording as closely as possible while fixing spelling, grammar, and requested dialect conventions.\n"
+                    + "* Output ONLY these two XML tags and nothing else:\n"
+                    + "<INSTRUCTION_CLASS>MODIFICATION</INSTRUCTION_CLASS>\n"
+                    + "<DRAFT>your result here</DRAFT>\n"
+                    + "\n"
+                    + "## Examples\n"
+                    + HEADER_COMMON_FOOTER;
 
     private static final Pattern RESPONSE_CONTAMINATION_PATTERN = Pattern.compile(
             "</?(?:EXAMPLE|CONTEXT|CURRENT_DRAFT|INSTRUCTION)\\b|^## (?:Examples|User's Current Request:)",
@@ -71,11 +113,22 @@ public final class PromptBuilder {
     }
 
     public static String buildRewritePrompt(String currentText, String instruction) {
+        return buildRewritePrompt(currentText, instruction, PromptConfigStore.STYLE_REPHRASE);
+    }
+
+    public static String buildRewritePrompt(
+            String currentText, String instruction, String rewriteStyle) {
         String safeText = currentText == null ? "" : currentText;
         String safeInstruction = instruction == null ? "" : instruction.trim();
-        // Ending with <DRAFT> prefills the response so composer_stylization_base starts generating
-        // the rewritten draft immediately and passes cleanly through Rambler's repair hook if active.
-        return COMPACT_V10_HEADER
+        String header;
+        if (PromptConfigStore.STYLE_LIGHT.equals(rewriteStyle)) {
+            header = COMPACT_LIGHT_HEADER;
+        } else if (PromptConfigStore.STYLE_BALANCED.equals(rewriteStyle)) {
+            header = COMPACT_BALANCED_HEADER;
+        } else {
+            header = COMPACT_REPHRASE_HEADER;
+        }
+        return header
                 + "<CONTEXT>\n"
                 + "<CURRENT_DRAFT>\n"
                 + safeText + "\n"

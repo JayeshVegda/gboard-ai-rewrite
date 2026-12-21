@@ -6,6 +6,7 @@ import app.morphe.patcher.patch.BytecodePatchContext
 import app.morphe.patcher.patch.Compatibility
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.bytecodePatch
+import app.morphe.patcher.patch.resourcePatch
 import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
 import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod.Companion.toMutable
@@ -14,6 +15,8 @@ import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
+import org.w3c.dom.Document
+import org.w3c.dom.Element
 
 internal const val GBOARD_PACKAGE = "com.google.android.inputmethod.latin"
 internal const val VERIFIED_GBOARD_18_8_3_VERSION = "18.8.3.1022711984-release-arm64-v8a"
@@ -32,23 +35,107 @@ internal val COMPATIBILITY_GBOARD = Compatibility(
 
 private const val DYNAMIC_CONFIG_TYPE = "Ldev/arch/gboardairewrite/AiRewriteDynamicConfig;"
 private const val SESSION_MANAGER_TYPE = "Ldev/arch/gboardairewrite/AiRewriteSessionManager;"
+private const val HOST_BRIDGE_TYPE = "Ldev/arch/gboardairewrite/AiRewriteHostBridge;"
 private const val EDITOR_INFO_TYPE = "Landroid/view/inputmethod/EditorInfo;"
+private const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
+private const val SETTINGS_ACTIVITY_CLASS = "dev.arch.gboardairewrite.AiRewriteSettingsActivity"
+private const val OPEN_SETTINGS_ACTION = "dev.arch.gboardairewrite.OPEN_SETTINGS"
+private const val DRAWABLE_ICON_SPARKLES = "@drawable/ic_ai_rewrite_sparkles"
+
+internal val aiRewriteSettingsResourcePatch = resourcePatch(
+    description = "Registers the Material You One-Tap AI Rewrite settings activity and fallback settings entry.",
+) {
+    compatibleWith(COMPATIBILITY_GBOARD)
+
+    execute {
+        document("AndroidManifest.xml").use { manifestDoc ->
+            registerSettingsActivity(manifestDoc)
+        }
+
+        val iconTarget = get("res/drawable/ic_ai_rewrite_sparkles.xml", false)
+        iconTarget.parentFile?.mkdirs()
+        iconTarget.writeText(
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <vector xmlns:android="http://schemas.android.com/apk/res/android"
+                android:width="24dp"
+                android:height="24dp"
+                android:viewportWidth="24"
+                android:viewportHeight="24"
+                android:tint="?android:attr/colorControlNormal">
+                <path
+                    android:fillColor="#FFFFFFFF"
+                    android:pathData="M10.2,5.8 L12.2,10.6 L17.0,12.6 L12.2,14.6 L10.2,19.4 L8.2,14.6 L3.4,12.6 L8.2,10.6 Z M18.2,2.8 L19.2,5.2 L21.6,6.2 L19.2,7.2 L18.2,9.6 L17.2,7.2 L14.8,6.2 L17.2,5.2 Z M17.8,15.4 L18.55,17.05 L20.2,17.8 L18.55,18.55 L17.8,20.2 L17.05,18.55 L15.4,17.8 L17.05,17.05 Z" />
+            </vector>
+            """.trimIndent() + "\n",
+            Charsets.UTF_8,
+        )
+
+        val stringsPath = "res/values/strings.xml"
+        if (get(stringsPath).isFile) {
+            document(stringsPath).use { stringsDoc ->
+                ensureString(stringsDoc, "ai_rewrite_settings_title", "One-Tap AI Rewrite")
+                ensureString(
+                    stringsDoc,
+                    "ai_rewrite_settings_summary",
+                    "Configure ✨ quick button, British English & Rambler prompts, strength, and auto-send",
+                )
+            }
+        }
+
+        val candidateXmls = listOf(
+            "res/xml/setting_rambler_voice_typing.xml",
+            "res/xml/setting_jetson_voice.xml",
+            "res/xml/setting_voice_unified.xml",
+            "res/xml/setting_voice.xml",
+        )
+        for (xmlPath in candidateXmls) {
+            if (!get(xmlPath).isFile) continue
+            document(xmlPath).use { screenDoc ->
+                injectVoiceSettingsFallbackEntry(screenDoc)
+            }
+        }
+    }
+}
 
 @Suppress("unused")
 val oneTapAiRewritePatch = bytecodePatch(
     name = "One-Tap AI Rewrite Button",
-    description = "Adds a permanent ✨ AI Rewrite button beside Gboard's microphone icon that reads the current text, invokes Google's native AI Rewrite backend with your saved British English (or custom) prompt, and replaces the text in one tap.",
+    description = "Adds a permanent ✨ AI Rewrite button beside Gboard's microphone icon (all languages), a Material You settings hub inside Patches & Rambler Enhancements, synced Rambler prompts, and optional Auto-Send.",
     default = true,
 ) {
     compatibleWith(COMPATIBILITY_GBOARD)
+    dependsOn(aiRewriteSettingsResourcePatch)
     extendWith("extensions/gboard-ai-rewrite.rve")
 
     execute {
         val imeTargets = AiRewriteDynamicResolver.resolveImeLifecycleTargets(this)
         val genAiTargets = AiRewriteDynamicResolver.resolveGenAiTargets(this)
+        val appTargets = AiRewriteDynamicResolver.resolveAppStartupTargets(this)
 
         installImeLifecycleHooks(imeTargets)
+        if (appTargets != null) {
+            installAppStartupHook(appTargets)
+        }
         rewriteDynamicConfigClinit(genAiTargets)
+    }
+}
+
+private fun installAppStartupHook(targets: AppStartupTargets) {
+    val onCreate = targets.onCreateMethod
+    val origHelperName = "aiRewrite\$origAppOnCreate"
+    if (targets.ownerClass.methods.none { it.name == origHelperName }) {
+        wrapInstanceMethod(
+            owner = targets.ownerClass,
+            original = onCreate,
+            helperName = origHelperName,
+            wrapperRegisters = 2,
+            wrapperBody = """
+                invoke-direct {p0}, ${targets.ownerClass.type}->$origHelperName()V
+                invoke-static/range {p0 .. p0}, $HOST_BRIDGE_TYPE->install(Ljava/lang/Object;)V
+                return-void
+            """.trimIndent(),
+        )
     }
 }
 
@@ -197,4 +284,124 @@ private fun rewriteDynamicConfigClinit(targets: GenAiTargets) {
 
     clinit.addInstructions(0, sb.toString().trimIndent())
     configClass.methods.add(clinit)
+}
+
+private fun registerSettingsActivity(manifestDoc: Document) {
+    val manifest = manifestDoc.documentElement
+    val application = manifest.childElements("application").firstOrNull()
+        ?: throw PatchException("AndroidManifest.xml is missing <application>")
+
+    val existing = application.childElements("activity").firstOrNull {
+        it.androidAttr("name") == SETTINGS_ACTIVITY_CLASS
+    }
+    val activity = existing ?: manifestDoc.createElement("activity").also(application::appendChild)
+    activity.setAndroidAttr("name", SETTINGS_ACTIVITY_CLASS)
+    activity.setAndroidAttr("exported", "false")
+    activity.setAndroidAttr("theme", "@android:style/Theme.DeviceDefault.Settings")
+    activity.setAndroidAttr("label", "@string/ai_rewrite_settings_title")
+    activity.setAndroidAttr("configChanges", "orientation|screenSize")
+
+    val filter = activity.childElements("intent-filter").firstOrNull { f ->
+        f.childElements("action").any { it.androidAttr("name") == OPEN_SETTINGS_ACTION }
+    } ?: manifestDoc.createElement("intent-filter").also(activity::appendChild)
+
+    if (filter.childElements("action").none { it.androidAttr("name") == OPEN_SETTINGS_ACTION }) {
+        filter.appendChild(
+            manifestDoc.createElement("action").apply {
+                setAndroidAttr("name", OPEN_SETTINGS_ACTION)
+            },
+        )
+    }
+    if (filter.childElements("category").none { it.androidAttr("name") == "android.intent.category.DEFAULT" }) {
+        filter.appendChild(
+            manifestDoc.createElement("category").apply {
+                setAndroidAttr("name", "android.intent.category.DEFAULT")
+            },
+        )
+    }
+}
+
+private fun injectVoiceSettingsFallbackEntry(screenDoc: Document) {
+    if (screenDoc.hasPreferenceKey("ai_rewrite_settings_entry")) {
+        return
+    }
+    val root = screenDoc.documentElement
+    val categoryTag = root.childElements()
+        .firstOrNull { it.tagName.endsWith("PreferenceCategory") }
+        ?.tagName
+        ?: "PreferenceCategory"
+    val anchor = root.childElements()
+        .lastOrNull { el ->
+            el.tagName.endsWith("PreferenceCategory") &&
+                el.androidAttr("key")?.startsWith("rambler_enh_") != true
+        }
+
+    val category = screenDoc.createElement(categoryTag).apply {
+        setAndroidAttr("key", "ai_rewrite_settings_category")
+        setAndroidAttr("title", "@string/ai_rewrite_settings_title")
+    }
+    val pref = screenDoc.createElement("Preference").apply {
+        setAndroidAttr("key", "ai_rewrite_settings_entry")
+        setAndroidAttr("persistent", "false")
+        setAndroidAttr("icon", DRAWABLE_ICON_SPARKLES)
+        setAndroidAttr("title", "@string/ai_rewrite_settings_title")
+        setAndroidAttr("summary", "@string/ai_rewrite_settings_summary")
+    }
+    pref.appendChild(
+        screenDoc.createElement("intent").apply {
+            setAndroidAttr("action", OPEN_SETTINGS_ACTION)
+        },
+    )
+    category.appendChild(pref)
+    if (anchor != null) {
+        root.insertBefore(category, anchor)
+    } else {
+        root.appendChild(category)
+    }
+}
+
+private fun Document.hasPreferenceKey(key: String): Boolean {
+    val all = getElementsByTagName("*")
+    for (i in 0 until all.length) {
+        val el = all.item(i) as? Element ?: continue
+        if (el.androidAttr("key") == key) {
+            return true
+        }
+    }
+    return false
+}
+
+private fun ensureString(stringsDoc: Document, name: String, value: String) {
+    val root = stringsDoc.documentElement
+    if (root.childElements("string").any { it.getAttribute("name") == name }) {
+        return
+    }
+    root.appendChild(
+        stringsDoc.createElement("string").apply {
+            setAttribute("name", name)
+            textContent = value
+        },
+    )
+}
+
+private fun Element.childElements(tagName: String? = null): List<Element> {
+    val result = mutableListOf<Element>()
+    val children = childNodes
+    for (i in 0 until children.length) {
+        val child = children.item(i) as? Element ?: continue
+        if (tagName == null || child.tagName == tagName) {
+            result.add(child)
+        }
+    }
+    return result
+}
+
+private fun Element.androidAttr(localName: String): String? {
+    val ns = getAttributeNS(ANDROID_NS, localName)
+    if (ns.isNotBlank()) return ns
+    return getAttribute("android:$localName").takeIf { it.isNotBlank() }
+}
+
+private fun Element.setAndroidAttr(localName: String, value: String) {
+    setAttributeNS(ANDROID_NS, "android:$localName", value)
 }

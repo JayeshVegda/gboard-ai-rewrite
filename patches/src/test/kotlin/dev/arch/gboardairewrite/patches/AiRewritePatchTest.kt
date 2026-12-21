@@ -6,6 +6,7 @@ import app.morphe.patcher.patch.loadPatchesFromJar
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -51,11 +52,16 @@ class AiRewritePatchTest {
                 patcher.use { p ->
                     p += loaded
                     val results = runBlocking { p.invoke().toList() }
-                    assertEquals("Expected 1 patch result for ${apk.name}", 1, results.size)
-                    val res = results.single()
-                    assertNull("Patch failed on ${apk.name}: ${res.exception?.message}", res.exception)
+                    assertTrue("Expected at least 1 patch result for ${apk.name}", results.isNotEmpty())
+                    results.forEach { res ->
+                        assertNull(
+                            "Patch ${res.patch.name} failed on ${apk.name}: ${res.exception?.message}",
+                            res.exception,
+                        )
+                    }
                     val output = p.get()
                     assertTrue("Expected patched dex files for ${apk.name}", output.dexFiles.isNotEmpty())
+                    assertNotNull("Expected patched resources for ${apk.name}", output.resources)
                 }
             } finally {
                 workspace.deleteRecursively()

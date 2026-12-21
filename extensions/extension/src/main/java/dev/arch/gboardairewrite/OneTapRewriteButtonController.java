@@ -11,8 +11,9 @@ import android.graphics.Color;
 import android.graphics.ColorFilter;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -20,7 +21,9 @@ import android.inputmethodservice.InputMethodService;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -28,6 +31,7 @@ import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.animation.LinearInterpolator;
@@ -43,17 +47,19 @@ import android.widget.Toast;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
  * Mounts a permanent one-tap ✨ AI Rewrite button directly beside Gboard's microphone icon
- * inside {@code keyboard_header_view_holder} without overlapping suggestions or toolbar chips.
+ * inside {@code keyboard_header_view_holder} across all header layouts (including English-only
+ * {@code ScaledKeyboardViewInner} ConstraintLayout headers and multilingual LinearLayout headers).
  */
 public final class OneTapRewriteButtonController {
     private static final String TAG = "GboardAiRewrite";
     private static final String BUTTON_TAG = "gboard_one_tap_ai_rewrite_btn";
-    private static final int RETRY_MAX_ATTEMPTS = 4;
-    private static final long RETRY_DELAY_MS = 110L;
+    private static final int RETRY_MAX_ATTEMPTS = 5;
+    private static final long RETRY_DELAY_MS = 100L;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final Object ATTACH_TOKEN = new Object();
@@ -61,8 +67,10 @@ public final class OneTapRewriteButtonController {
     private static WeakReference<InputMethodService> activeService = new WeakReference<>(null);
     private static WeakReference<ViewGroup> observedHeaderHolder = new WeakReference<>(null);
     private static WeakReference<FrameLayout> activeButton = new WeakReference<>(null);
+    private static WeakReference<View> activePowerKey = new WeakReference<>(null);
     private static ViewGroup.OnHierarchyChangeListener headerHierarchyListener;
     private static View.OnLayoutChangeListener headerLayoutListener;
+    private static ViewTreeObserver.OnPreDrawListener headerPreDrawListener;
     private static volatile int cachedHeaderHolderId;
     private static volatile int cachedPowerKeyId;
     private static volatile int cachedEndExtraKeyId;
@@ -77,9 +85,27 @@ public final class OneTapRewriteButtonController {
         scheduleAttach(service, 0);
     }
 
+    public static void ensureAttached() {
+        InputMethodService service = activeService.get();
+        if (service != null) {
+            scheduleAttach(service, 0);
+        } else {
+            refreshVisibility();
+        }
+    }
+
+    public static void refreshVisibility() {
+        refreshAvailability();
+        InputMethodService service = activeService.get();
+        if (service != null) {
+            MAIN_HANDLER.post(() -> attachNow(service));
+        }
+    }
+
     public static void refreshAvailability() {
         FrameLayout btn = activeButton.get();
         if (btn != null) {
+            syncButtonVisibilityWithPowerKey(btn, activePowerKey.get());
             updateButtonVisualState(btn);
         }
     }
@@ -96,6 +122,7 @@ public final class OneTapRewriteButtonController {
         MAIN_HANDLER.removeCallbacksAndMessages(ATTACH_TOKEN);
         detachHeaderListeners();
         activeButton.clear();
+        activePowerKey.clear();
         activeService.clear();
     }
 
@@ -111,7 +138,7 @@ public final class OneTapRewriteButtonController {
             if (!attachNow(service) && attempt < RETRY_MAX_ATTEMPTS) {
                 scheduleAttach(service, attempt + 1);
             }
-        }, ATTACH_TOKEN, android.os.SystemClock.uptimeMillis() + delay);
+        }, ATTACH_TOKEN, SystemClock.uptimeMillis() + delay);
     }
 
     private static boolean attachNow(InputMethodService service) {
@@ -174,12 +201,27 @@ public final class OneTapRewriteButtonController {
                 if (btn == null || !btn.isAttachedToWindow()) {
                     mountIntoHeader(service, headerHolder);
                 } else {
+                    syncButtonVisibilityWithPowerKey(btn, activePowerKey.get());
                     syncButtonTint(btn, headerHolder);
                 }
             }
         };
+        headerPreDrawListener = () -> {
+            if (activeService.get() == service) {
+                FrameLayout btn = activeButton.get();
+                View power = activePowerKey.get();
+                if (btn != null && btn.isAttachedToWindow() && power != null) {
+                    syncButtonVisibilityWithPowerKey(btn, power);
+                }
+            }
+            return true;
+        };
         headerHolder.setOnHierarchyChangeListener(headerHierarchyListener);
         headerHolder.addOnLayoutChangeListener(headerLayoutListener);
+        ViewTreeObserver vto = headerHolder.getViewTreeObserver();
+        if (vto != null && vto.isAlive()) {
+            vto.addOnPreDrawListener(headerPreDrawListener);
+        }
         observedHeaderHolder = new WeakReference<>(headerHolder);
     }
 
@@ -192,10 +234,17 @@ public final class OneTapRewriteButtonController {
             if (headerLayoutListener != null) {
                 holder.removeOnLayoutChangeListener(headerLayoutListener);
             }
+            if (headerPreDrawListener != null) {
+                ViewTreeObserver vto = holder.getViewTreeObserver();
+                if (vto != null && vto.isAlive()) {
+                    vto.removeOnPreDrawListener(headerPreDrawListener);
+                }
+            }
         }
         observedHeaderHolder.clear();
         headerHierarchyListener = null;
         headerLayoutListener = null;
+        headerPreDrawListener = null;
     }
 
     private static boolean mountIntoHeader(InputMethodService service, ViewGroup headerHolder) {
@@ -208,39 +257,96 @@ public final class OneTapRewriteButtonController {
                 service, "key_pos_header_end_extra_key", cachedEndExtraKeyId);
         cachedEndExtraKeyId = endExtraKeyId;
 
-        View powerKey = headerHolder.findViewById(powerKeyId);
-        if (powerKey == null) {
-            return false;
-        }
-        ViewParent powerParent = powerKey.getParent();
-        if (!(powerParent instanceof ViewGroup container)) {
+        List<View> powerKeys = new ArrayList<>();
+        collectViewsById(headerHolder, powerKeyId, powerKeys);
+        if (powerKeys.isEmpty()) {
             return false;
         }
 
-        // Check if our button is already mounted in this header subtree.
-        View existing = container.findViewWithTag(BUTTON_TAG);
-        if (existing instanceof FrameLayout existingBtn) {
-            activeButton = new WeakReference<>(existingBtn);
-            syncButtonTint(existingBtn, headerHolder);
-            updateButtonVisualState(existingBtn);
-            return true;
-        }
+        boolean mountedAny = false;
+        FrameLayout preferredButton = null;
+        View preferredPowerKey = null;
 
-        FrameLayout button = buildButton(service);
-        if (mountIntoConstraintHeader(container, powerKey, endExtraKeyId, button)) {
-            activeButton = new WeakReference<>(button);
+        for (View powerKey : powerKeys) {
+            ViewParent powerParent = powerKey.getParent();
+            if (!(powerParent instanceof ViewGroup container)) {
+                continue;
+            }
+            View existing = container.findViewWithTag(BUTTON_TAG);
+            FrameLayout button;
+            if (existing instanceof FrameLayout existingBtn) {
+                button = existingBtn;
+                mountedAny = true;
+            } else {
+                button = buildButton(service);
+                boolean mounted = mountIntoConstraintHeader(container, powerKey, endExtraKeyId, button)
+                        || mountIntoLinearStripHeader(container, powerKey, button);
+                if (!mounted) {
+                    continue;
+                }
+                mountedAny = true;
+            }
+
+            syncButtonVisibilityWithPowerKey(button, powerKey);
             syncButtonTint(button, headerHolder);
             updateButtonVisualState(button);
-            return true;
+
+            if (preferredButton == null || powerKey.getVisibility() == View.VISIBLE) {
+                preferredButton = button;
+                preferredPowerKey = powerKey;
+            }
         }
 
-        if (mountIntoLinearStripHeader(container, powerKey, button)) {
-            activeButton = new WeakReference<>(button);
-            syncButtonTint(button, headerHolder);
-            updateButtonVisualState(button);
-            return true;
+        if (preferredButton != null) {
+            activeButton = new WeakReference<>(preferredButton);
+            activePowerKey = new WeakReference<>(preferredPowerKey);
         }
-        return false;
+        return mountedAny;
+    }
+
+    private static void collectViewsById(View view, int targetId, List<View> out) {
+        if (view == null) {
+            return;
+        }
+        if (view.getId() == targetId) {
+            out.add(view);
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                collectViewsById(vg.getChildAt(i), targetId, out);
+            }
+        }
+    }
+
+    private static void syncButtonVisibilityWithPowerKey(FrameLayout btn, View powerKey) {
+        if (btn == null) {
+            return;
+        }
+        boolean enabled = PromptConfigStore.isButtonEnabled(btn.getContext());
+        if (!enabled) {
+            if (btn.getVisibility() != View.GONE) {
+                btn.animate().cancel();
+                btn.setVisibility(View.GONE);
+            }
+            return;
+        }
+        // Always remain VISIBLE whenever mic/header is active, defeating Gboard's fnm.aj(alpha=0, INVISIBLE)
+        // pass in English-only headers while hiding cleanly if powerKey itself is hidden.
+        boolean shouldShow = powerKey == null || powerKey.getVisibility() == View.VISIBLE;
+        int desiredVisibility = shouldShow ? View.VISIBLE : View.INVISIBLE;
+        if (btn.getVisibility() != desiredVisibility) {
+            btn.animate().cancel();
+            btn.setVisibility(desiredVisibility);
+        }
+        if (shouldShow) {
+            if (btn.getAlpha() < 0.99f) {
+                btn.animate().cancel();
+                btn.setAlpha(1.0f);
+            }
+            if (btn.getTranslationY() != 0f) {
+                btn.setTranslationY(0f);
+            }
+        }
     }
 
     private static boolean mountIntoLinearStripHeader(
@@ -283,8 +389,9 @@ public final class OneTapRewriteButtonController {
             return false;
         }
 
-        View template = endExtraKey != null ? endExtraKey : powerKey;
-        ViewGroup.LayoutParams buttonLp = cloneLayoutParams(template.getLayoutParams());
+        // Always clone powerKey's LayoutParams (never endExtraKey's, which may reference a Guideline
+        // with constrainedWidth=true and collapse the button to 0px in English-only headers).
+        ViewGroup.LayoutParams buttonLp = cloneLayoutParams(powerKey.getLayoutParams());
         if (buttonLp == null) {
             return false;
         }
@@ -292,29 +399,14 @@ public final class OneTapRewriteButtonController {
         buttonLp.width = resolveTouchSizePx(container.getContext(), powerKey);
         buttonLp.height = ViewGroup.LayoutParams.MATCH_PARENT;
 
-        // Ensure button's endToStart points to endExtraKey (or powerKey), while keeping vertical
-        // topToTop=0 / bottomToBottom=0 copied from template and clearing horizontal start/endToEnd.
-        if (endExtraKey != null) {
-            Field btnEndToStart = findIntFieldMatching(buttonLp, powerId);
-            if (btnEndToStart != null) {
-                try {
-                    btnEndToStart.setInt(buttonLp, targetEndAnchorId);
-                } catch (Throwable ignored) {
-                    return false;
-                }
-            }
-        } else {
-            // Template was powerKey (which has endToEnd=0, no endToStart). Set endToStart = powerId
-            // and clear endToEnd=0 -> -1 so button sits immediately left of powerKey.
-            try {
-                Field centerEndToStart = centerLp.getClass().getField(endToStartField.getName());
-                centerEndToStart.setAccessible(true);
-                centerEndToStart.setInt(buttonLp, powerId);
-                clearMatchingConstraintField(buttonLp, 0, endToStartField.getName());
-            } catch (Throwable err) {
-                Log.w(TAG, "Unable to configure constraint LP from powerKey", err);
-                return false;
-            }
+        try {
+            Field btnEndToStart = buttonLp.getClass().getField(endToStartField.getName());
+            btnEndToStart.setAccessible(true);
+            btnEndToStart.setInt(buttonLp, targetEndAnchorId);
+            clearMatchingConstraintField(buttonLp, 0, endToStartField.getName());
+        } catch (Throwable err) {
+            Log.w(TAG, "Unable to configure constraint LP from powerKey", err);
+            return false;
         }
 
         try {
@@ -374,10 +466,9 @@ public final class OneTapRewriteButtonController {
 
     private static void clearMatchingConstraintField(
             ViewGroup.LayoutParams lp, int currentVal, String keepName) {
-        // When cloning powerKey (endToEnd=0, topToTop=0, bottomToBottom=0), only clear the last
-        // non-vertical 0 constraint if needed; powerKey uses endToEnd=0 which in ConstraintLayout
-        // LayoutParams follows start/end block (fields s..v after top/bottom fields i..l).
-        // Checking by field ordering avoids clearing topToTop/bottomToBottom.
+        // powerKey has topToTop=0, bottomToBottom=0, and endToEnd=0 (declared after top/bottom in
+        // ConstraintLayout$LayoutParams). Clearing the 3rd+ 0 field detaches endToEnd without
+        // disturbing topToTop or bottomToBottom.
         Field[] fields = lp.getClass().getFields();
         int zeroMatchesSeen = 0;
         for (Field f : fields) {
@@ -387,8 +478,6 @@ public final class OneTapRewriteButtonController {
             try {
                 if (f.getInt(lp) == currentVal) {
                     zeroMatchesSeen++;
-                    // topToTop (1st) and bottomToBottom (2nd) precede endToEnd (3rd) in
-                    // ConstraintLayout.LayoutParams source declaration order.
                     if (zeroMatchesSeen >= 3) {
                         f.setInt(lp, -1);
                     }
@@ -450,7 +539,7 @@ public final class OneTapRewriteButtonController {
         btn.setOnClickListener(v -> onRewriteClicked(btn));
         btn.setOnLongClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-            showPromptCustomizerDialog(btn);
+            showQuickMenuDialog(btn);
             return true;
         });
         return btn;
@@ -490,8 +579,6 @@ public final class OneTapRewriteButtonController {
                         }
                         String autoSendMode = PromptConfigStore.readAutoSendMode(ctx);
                         if (!PromptConfigStore.AUTO_SEND_OFF.equals(autoSendMode)) {
-                            // Give the target app's TextWatcher one frame to process commitText
-                            // before triggering IME_ACTION_SEND or KEYCODE_ENTER.
                             MAIN_HANDLER.postDelayed(() -> AiRewriteSessionManager.dispatchAutoSend(
                                     capture.snapshot, autoSendMode), 50L);
                         }
@@ -510,133 +597,341 @@ public final class OneTapRewriteButtonController {
                 });
     }
 
-    private static void showPromptCustomizerDialog(View anchorView) {
+    private static void showQuickMenuDialog(View anchorView) {
         Context ctx = anchorView.getContext();
         IBinder token = anchorView.getWindowToken();
         if (token == null) {
             return;
         }
+
+        AiRewriteTheme.Palette pal = AiRewriteTheme.palette(ctx);
         PromptConfigStore.ActivePrompt current = PromptConfigStore.resolveActivePrompt(ctx);
         List<PromptConfigStore.RamblerPrompt> ramblerPrompts =
                 PromptConfigStore.readRamblerSavedPrompts(ctx);
 
-        LinearLayout root = new LinearLayout(ctx);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(ctx, 16);
-        root.setPadding(pad, dp(ctx, 10), pad, dp(ctx, 4));
+        int dp8 = dp(ctx, 8);
+        int dp12 = dp(ctx, 12);
+        int dp14 = dp(ctx, 14);
+        int dp16 = dp(ctx, 16);
 
-        TextView currentSummary = new TextView(ctx);
-        currentSummary.setText("Active: " + current.label + "\n" + current.instruction);
-        currentSummary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        currentSummary.setPadding(0, 0, 0, dp(ctx, 10));
-        root.addView(currentSummary);
-
-        final EditText customInput = new EditText(ctx);
-        customInput.setHint("Enter custom rewrite prompt...");
-        customInput.setText(PromptConfigStore.readCustomPromptDraft(ctx));
-        customInput.setInputType(
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        customInput.setMinLines(2);
-        customInput.setMaxLines(5);
-        root.addView(customInput);
-
-        AlertDialog.Builder builder = new AlertDialog.Builder(ctx)
-                .setTitle("AI Rewrite Prompt");
-
-        ScrollView scroll = new ScrollView(ctx);
-        LinearLayout listLayout = new LinearLayout(ctx);
-        listLayout.setOrientation(LinearLayout.VERTICAL);
-        listLayout.addView(root);
+        LinearLayout sheet = new LinearLayout(ctx);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp16, dp16, dp16, dp14);
+        GradientDrawable sheetBg = new GradientDrawable();
+        sheetBg.setColor(pal.background);
+        sheetBg.setCornerRadius(AiRewriteTheme.dpf(ctx, 26f));
+        sheetBg.setStroke(dp(ctx, 1), pal.stroke);
+        sheet.setBackground(sheetBg);
 
         final AlertDialog[] dialogHolder = new AlertDialog[1];
 
-        addOptionButton(listLayout, ctx, "Auto: British English (Rambler / Default)", () -> {
-            PromptConfigStore.setAutoBritishMode(ctx);
-            showToast(ctx, "Using Auto British English prompt");
+        // Header row: Sparkle badge + Title + "All Settings" M3 pill button
+        LinearLayout header = new LinearLayout(ctx);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        FrameLayout badge = new FrameLayout(ctx);
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(pal.accentContainer);
+        badge.setBackground(circle);
+        badge.addView(
+                new AiRewriteTheme.VectorIconView(
+                        ctx, AiRewriteTheme.IconType.SPARKLES, pal.onAccentContainer),
+                new FrameLayout.LayoutParams(dp(ctx, 18), dp(ctx, 18), Gravity.CENTER));
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 34));
+        badgeLp.rightMargin = dp(ctx, 10);
+        header.addView(badge, badgeLp);
+
+        LinearLayout titleCol = new LinearLayout(ctx);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        TextView titleTv = new TextView(ctx);
+        titleTv.setText("One-Tap AI Rewrite");
+        titleTv.setTextColor(pal.primary);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        titleTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        titleCol.addView(titleTv);
+
+        TextView subTv = new TextView(ctx);
+        subTv.setText(current.label);
+        subTv.setTextColor(pal.accent);
+        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        subTv.setSingleLine(true);
+        subTv.setEllipsize(TextUtils.TruncateAt.END);
+        titleCol.addView(subTv);
+        header.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout settingsBtn = new LinearLayout(ctx);
+        settingsBtn.setOrientation(LinearLayout.HORIZONTAL);
+        settingsBtn.setGravity(Gravity.CENTER_VERTICAL);
+        settingsBtn.setPadding(dp12, dp(ctx, 7), dp12, dp(ctx, 7));
+        settingsBtn.setBackground(AiRewriteTheme.pillBackground(
+                ctx, pal.accentContainer, Color.TRANSPARENT, pal.pressed, 16));
+        settingsBtn.setClickable(true);
+        settingsBtn.setFocusable(true);
+        settingsBtn.addView(
+                new AiRewriteTheme.VectorIconView(
+                        ctx, AiRewriteTheme.IconType.SETTINGS, pal.onAccentContainer),
+                new LinearLayout.LayoutParams(dp(ctx, 15), dp(ctx, 15)));
+        TextView settingsTv = new TextView(ctx);
+        settingsTv.setText("Settings");
+        settingsTv.setTextColor(pal.onAccentContainer);
+        settingsTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        settingsTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.leftMargin = dp(ctx, 5);
+        settingsBtn.addView(settingsTv, stLp);
+        settingsBtn.setOnClickListener(v -> {
+            if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+            AiRewriteSettingsActivity.launchFrom(ctx);
+        });
+        header.addView(settingsBtn);
+
+        LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headerLp.bottomMargin = dp12;
+        sheet.addView(header, headerLp);
+
+        // Quick Toggles Row (Auto-Send + Style Strength + Hide)
+        LinearLayout togglesRow = new LinearLayout(ctx);
+        togglesRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        String sendMode = PromptConfigStore.readAutoSendMode(ctx);
+        boolean sendOn = !PromptConfigStore.AUTO_SEND_OFF.equals(sendMode);
+        TextView sendPill = buildQuickPill(
+                ctx,
+                pal,
+                sendOn ? "Auto-Send: ON" : "Auto-Send: OFF",
+                sendOn);
+        sendPill.setOnClickListener(v -> {
+            String next = PromptConfigStore.toggleAutoSend(ctx);
+            boolean nowOn = !PromptConfigStore.AUTO_SEND_OFF.equals(next);
+            showToast(ctx, "After rewrite: " + PromptConfigStore.autoSendLabel(next));
             if (dialogHolder[0] != null) dialogHolder[0].dismiss();
         });
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        spLp.rightMargin = dp(ctx, 6);
+        togglesRow.addView(sendPill, spLp);
+
+        String style = PromptConfigStore.readRewriteStyle(ctx);
+        TextView stylePill = buildQuickPill(
+                ctx, pal, PromptConfigStore.rewriteStyleLabel(style), true);
+        stylePill.setOnClickListener(v -> {
+            String next = PromptConfigStore.STYLE_REPHRASE.equals(style)
+                    ? PromptConfigStore.STYLE_BALANCED
+                    : PromptConfigStore.STYLE_BALANCED.equals(style)
+                            ? PromptConfigStore.STYLE_LIGHT
+                            : PromptConfigStore.STYLE_REPHRASE;
+            PromptConfigStore.writeRewriteStyle(ctx, next);
+            showToast(ctx, "Strength: " + PromptConfigStore.rewriteStyleLabel(next));
+            if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+        });
+        LinearLayout.LayoutParams stpLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        stpLp.rightMargin = dp(ctx, 6);
+        togglesRow.addView(stylePill, stpLp);
+
+        TextView hidePill = buildQuickPill(ctx, pal, "Hide ✨", false);
+        hidePill.setOnClickListener(v -> {
+            PromptConfigStore.setButtonEnabled(ctx, false);
+            refreshVisibility();
+            showToast(ctx, "Hidden. Re-enable in Patches -> One-Tap AI Rewrite");
+            if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+        });
+        togglesRow.addView(hidePill, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        trLp.bottomMargin = dp12;
+        sheet.addView(togglesRow, trLp);
+
+        // Scrollable Prompt Cards
+        ScrollView scroll = new ScrollView(ctx);
+        LinearLayout listLayout = new LinearLayout(ctx);
+        listLayout.setOrientation(LinearLayout.VERTICAL);
+
+        int totalRows = 2 + ramblerPrompts.size();
+        int idx = 0;
+
+        addQuickPromptCard(
+                listLayout,
+                ctx,
+                pal,
+                "Auto: British English",
+                PromptConfigStore.findBritishPrompt(ramblerPrompts) != null
+                        ? "Uses your Rambler British prompt automatically"
+                        : PromptConfigStore.DEFAULT_BRITISH_PROMPT,
+                PromptConfigStore.MODE_AUTO_BRITISH.equals(current.mode),
+                positionFor(idx++, totalRows),
+                () -> {
+                    PromptConfigStore.setAutoBritishMode(ctx);
+                    showToast(ctx, "Active: Auto British English");
+                    if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+                });
 
         for (PromptConfigStore.RamblerPrompt rp : ramblerPrompts) {
+            boolean selected = PromptConfigStore.MODE_RAMBLER_ID.equals(current.mode)
+                    && rp.id.equals(current.selectedRamblerId);
             String title = rp.label.isEmpty() ? rp.instruction : rp.label;
-            addOptionButton(listLayout, ctx, "★ " + title, () -> {
-                PromptConfigStore.setRamblerPromptMode(ctx, rp.id);
-                showToast(ctx, "Selected: " + title);
-                if (dialogHolder[0] != null) dialogHolder[0].dismiss();
-            });
+            addQuickPromptCard(
+                    listLayout,
+                    ctx,
+                    pal,
+                    "★ " + title,
+                    rp.instruction,
+                    selected,
+                    positionFor(idx++, totalRows),
+                    () -> {
+                        PromptConfigStore.setRamblerPromptMode(ctx, rp.id);
+                        showToast(ctx, "Selected: " + title);
+                        if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+                    });
         }
 
-        String currentAutoSend = PromptConfigStore.readAutoSendMode(ctx);
-        TextView sendHeader = new TextView(ctx);
-        sendHeader.setText("After Rewrite (Auto-Send / Enter)");
-        sendHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        sendHeader.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        sendHeader.setPadding(pad, dp(ctx, 12), pad, dp(ctx, 4));
-        listLayout.addView(sendHeader);
-
-        addAutoSendOption(listLayout, ctx, dialogHolder, currentAutoSend,
-                PromptConfigStore.AUTO_SEND_OFF, "Off (replace text only)");
-        addAutoSendOption(listLayout, ctx, dialogHolder, currentAutoSend,
-                PromptConfigStore.AUTO_SEND_SMART, "Smart Send (IME Send, else Enter)");
-        addAutoSendOption(listLayout, ctx, dialogHolder, currentAutoSend,
-                PromptConfigStore.AUTO_SEND_IME_ACTION, "Send Action only (IME_ACTION_SEND)");
-        addAutoSendOption(listLayout, ctx, dialogHolder, currentAutoSend,
-                PromptConfigStore.AUTO_SEND_ENTER, "Always hit Enter key");
+        addQuickPromptCard(
+                listLayout,
+                ctx,
+                pal,
+                "Custom Prompt (edit…)",
+                PromptConfigStore.readCustomPromptDraft(ctx),
+                PromptConfigStore.MODE_CUSTOM.equals(current.mode),
+                positionFor(idx, totalRows),
+                () -> {
+                    if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+                    showInlineCustomEditor(ctx, token, pal);
+                });
 
         scroll.addView(listLayout);
-        builder.setView(scroll);
-        builder.setPositiveButton("Use Custom Text", (d, which) -> {
-            String text = customInput.getText() == null ? "" : customInput.getText().toString().trim();
-            if (text.isEmpty()) {
-                showToast(ctx, "Prompt cannot be empty");
-                return;
-            }
-            PromptConfigStore.setCustomPromptMode(ctx, text);
-            showToast(ctx, "Saved custom AI Rewrite prompt");
-        });
-        builder.setNegativeButton("Cancel", null);
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, Math.min(280, 76 * Math.min(totalRows, 4))));
+        sheet.addView(scroll, scLp);
 
-        AlertDialog dialog = builder.create();
+        AlertDialog dialog = new AlertDialog.Builder(ctx)
+                .setView(sheet)
+                .create();
         dialogHolder[0] = dialog;
         Window win = dialog.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            WindowManager.LayoutParams lp = win.getAttributes();
+            lp.token = token;
+            lp.type = WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG;
+            lp.gravity = Gravity.BOTTOM;
+            lp.y = dp8;
+            lp.width = WindowManager.LayoutParams.MATCH_PARENT;
+            win.setAttributes(lp);
+        }
+        dialog.show();
+    }
+
+    private static TextView buildQuickPill(
+            Context ctx, AiRewriteTheme.Palette pal, String text, boolean active) {
+        TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        tv.setTextColor(active ? pal.onAccentContainer : pal.primary);
+        tv.setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8));
+        tv.setBackground(AiRewriteTheme.pillBackground(
+                ctx,
+                active ? pal.accentContainer : pal.surface,
+                active ? pal.accent : pal.stroke,
+                pal.pressed,
+                16));
+        tv.setClickable(true);
+        tv.setFocusable(true);
+        return tv;
+    }
+
+    private static void addQuickPromptCard(
+            LinearLayout parent,
+            Context ctx,
+            AiRewriteTheme.Palette pal,
+            String title,
+            String subtitle,
+            boolean selected,
+            AiRewriteTheme.CardPosition pos,
+            Runnable onClick) {
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(ctx, 14), dp(ctx, 10), dp(ctx, 14), dp(ctx, 10));
+        card.setBackground(AiRewriteTheme.groupedCardBackground(ctx, pal, pos, selected));
+        card.setClickable(true);
+        card.setFocusable(true);
+
+        TextView t = new TextView(ctx);
+        t.setText(title);
+        t.setTextColor(selected ? pal.onAccentContainer : pal.primary);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        card.addView(t);
+
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView s = new TextView(ctx);
+            s.setText(subtitle);
+            s.setTextColor(selected ? pal.onAccentContainer : pal.secondary);
+            s.setAlpha(selected ? 0.85f : 1f);
+            s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            s.setMaxLines(2);
+            s.setEllipsize(TextUtils.TruncateAt.END);
+            card.addView(s);
+        }
+
+        card.setOnClickListener(v -> onClick.run());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(ctx, 3);
+        parent.addView(card, lp);
+    }
+
+    private static void showInlineCustomEditor(
+            Context ctx, IBinder token, AiRewriteTheme.Palette pal) {
+        LinearLayout wrap = new LinearLayout(ctx);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(ctx, 18), dp(ctx, 12), dp(ctx, 18), dp(ctx, 4));
+
+        EditText input = new EditText(ctx);
+        input.setText(PromptConfigStore.readCustomPromptDraft(ctx));
+        input.setHint("Enter custom rewrite prompt...");
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        input.setMinLines(2);
+        input.setMaxLines(5);
+        wrap.addView(input);
+
+        AlertDialog dlg = new AlertDialog.Builder(ctx)
+                .setTitle("Custom AI Rewrite Prompt")
+                .setView(wrap)
+                .setPositiveButton("Save & Use", (d, w) -> {
+                    String text = input.getText() == null ? "" : input.getText().toString().trim();
+                    if (text.isEmpty()) {
+                        showToast(ctx, "Prompt cannot be empty");
+                        return;
+                    }
+                    PromptConfigStore.setCustomPromptMode(ctx, text);
+                    showToast(ctx, "Saved custom AI Rewrite prompt");
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+        Window win = dlg.getWindow();
         if (win != null) {
             WindowManager.LayoutParams lp = win.getAttributes();
             lp.token = token;
             lp.type = WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG;
             win.setAttributes(lp);
         }
-        dialog.show();
+        dlg.show();
     }
 
-    private static void addAutoSendOption(
-            LinearLayout parent,
-            Context ctx,
-            AlertDialog[] dialogHolder,
-            String currentMode,
-            String optionMode,
-            String label) {
-        String prefix = optionMode.equals(currentMode) ? "✓ " : "   ";
-        addOptionButton(parent, ctx, prefix + label, () -> {
-            PromptConfigStore.writeAutoSendMode(ctx, optionMode);
-            showToast(ctx, "After rewrite: " + label);
-            if (dialogHolder[0] != null) dialogHolder[0].dismiss();
-        });
-    }
-
-    private static void addOptionButton(
-            LinearLayout parent, Context ctx, String label, Runnable onClick) {
-        TextView item = new TextView(ctx);
-        item.setText(label);
-        item.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        item.setPadding(dp(ctx, 16), dp(ctx, 10), dp(ctx, 16), dp(ctx, 10));
-        item.setClickable(true);
-        item.setFocusable(true);
-        TypedValue out = new TypedValue();
-        if (ctx.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, out, true)) {
-            item.setBackgroundResource(out.resourceId);
-        }
-        item.setOnClickListener(v -> onClick.run());
-        parent.addView(item, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    private static AiRewriteTheme.CardPosition positionFor(int idx, int total) {
+        if (total <= 1) return AiRewriteTheme.CardPosition.SINGLE;
+        if (idx == 0) return AiRewriteTheme.CardPosition.TOP;
+        if (idx >= total - 1) return AiRewriteTheme.CardPosition.BOTTOM;
+        return AiRewriteTheme.CardPosition.MIDDLE;
     }
 
     private static void setLoadingState(FrameLayout btn, boolean loading) {

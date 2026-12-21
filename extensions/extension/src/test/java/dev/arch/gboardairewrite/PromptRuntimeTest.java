@@ -32,7 +32,32 @@ public class PromptRuntimeTest {
                 "Convert to British English");
         assertTrue(prompt.contains("<CURRENT_DRAFT>\nHey, what color is your favorite?\n</CURRENT_DRAFT>"));
         assertTrue(prompt.contains("<INSTRUCTION>Convert to British English</INSTRUCTION>"));
+        assertTrue(prompt.contains("Actively rephrase wording"));
         assertTrue(prompt.endsWith("<DRAFT>"));
+
+        String lightPrompt = PromptBuilder.buildRewritePrompt(
+                "Hello",
+                "Convert to British English",
+                PromptConfigStore.STYLE_LIGHT);
+        assertTrue(lightPrompt.contains("Lightly apply <INSTRUCTION>"));
+    }
+
+    @Test
+    public void buttonToggleStyleAndAutoSendTogglePersistCleanly() {
+        var ctx = RuntimeEnvironment.getApplication();
+        assertTrue(PromptConfigStore.isButtonEnabled(ctx));
+        assertTrue(PromptConfigStore.setButtonEnabled(ctx, false));
+        assertFalse(PromptConfigStore.isButtonEnabled(ctx));
+        assertTrue(PromptConfigStore.setButtonEnabled(ctx, true));
+        assertTrue(PromptConfigStore.isButtonEnabled(ctx));
+
+        assertEquals(PromptConfigStore.STYLE_REPHRASE, PromptConfigStore.readRewriteStyle(ctx));
+        assertTrue(PromptConfigStore.writeRewriteStyle(ctx, PromptConfigStore.STYLE_BALANCED));
+        assertEquals(PromptConfigStore.STYLE_BALANCED, PromptConfigStore.readRewriteStyle(ctx));
+
+        assertTrue(PromptConfigStore.writeAutoSendMode(ctx, PromptConfigStore.AUTO_SEND_ENTER));
+        assertEquals(PromptConfigStore.AUTO_SEND_OFF, PromptConfigStore.toggleAutoSend(ctx));
+        assertEquals(PromptConfigStore.AUTO_SEND_ENTER, PromptConfigStore.toggleAutoSend(ctx));
     }
 
     @Test

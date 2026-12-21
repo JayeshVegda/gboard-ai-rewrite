@@ -17,6 +17,11 @@ import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
 
+internal data class AppStartupTargets(
+    val ownerClass: MutableClass,
+    val onCreateMethod: MutableMethod,
+)
+
 internal data class ImeLifecycleTargets(
     val imeClass: MutableClass,
     val onStartInputView: MutableMethod,
@@ -48,6 +53,9 @@ internal data class GenAiTargets(
 
 internal object AiRewriteDynamicResolver {
     private const val INPUT_METHOD_SERVICE_TYPE = "Landroid/inputmethodservice/InputMethodService;"
+    private const val HILT_LATIN_APP_TYPE =
+        "Lcom/google/android/apps/inputmethod/latin/HiltLatinApp;"
+    private const val ANDROID_APPLICATION_TYPE = "Landroid/app/Application;"
     private const val EDITOR_INFO_TYPE = "Landroid/view/inputmethod/EditorInfo;"
     private const val CONTEXT_TYPE = "Landroid/content/Context;"
     private const val STRING_TYPE = "Ljava/lang/String;"
@@ -99,6 +107,35 @@ internal object AiRewriteDynamicResolver {
             onWindowHidden = findMethod("onWindowHidden"),
             onDestroy = findMethod("onDestroy"),
         )
+    }
+
+    fun resolveAppStartupTargets(context: BytecodePatchContext): AppStartupTargets? {
+        var curType: String? = HILT_LATIN_APP_TYPE
+        var depth = 0
+        while (curType != null && curType != ANDROID_APPLICATION_TYPE && depth < 12) {
+            val clsDef = context.classDefByOrNull(curType) ?: break
+            val hasOnCreate = clsDef.methods.any { method ->
+                !AccessFlags.STATIC.isSet(method.accessFlags) &&
+                    method.name == "onCreate" &&
+                    method.parameterTypes.isEmpty() &&
+                    method.returnType == "V" &&
+                    method.implementation != null
+            }
+            if (hasOnCreate) {
+                val owner = context.mutableClassDefBy(clsDef.type)
+                val onCreate = owner.methods.first { method ->
+                    !AccessFlags.STATIC.isSet(method.accessFlags) &&
+                        method.name == "onCreate" &&
+                        method.parameterTypes.isEmpty() &&
+                        method.returnType == "V" &&
+                        method.implementation != null
+                }
+                return AppStartupTargets(ownerClass = owner, onCreateMethod = onCreate)
+            }
+            curType = clsDef.superclass
+            depth++
+        }
+        return null
     }
 
     fun resolveGenAiTargets(context: BytecodePatchContext): GenAiTargets {

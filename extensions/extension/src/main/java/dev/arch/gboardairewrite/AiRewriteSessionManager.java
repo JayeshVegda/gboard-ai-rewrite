@@ -104,7 +104,7 @@ public final class AiRewriteSessionManager {
             activeRequestId = 0L;
         }
         NativeRewriteBridge.cancelInFlight();
-        OneTapRewriteButtonController.refreshAvailability();
+        OneTapRewriteButtonController.ensureAttached();
     }
 
     public static void onInputEnded() {
