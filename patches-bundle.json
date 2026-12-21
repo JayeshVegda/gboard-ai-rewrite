@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-21T14:25:00",
-  "description": "v1.0.7: Fixed Android TextToSpeech main-looper initialization, added automatic TTS prewarming when keyboard opens, cut spoken command length & boosted speech rate (1.65x), enabled Rambler cursor awareness (abiz), and added live latency/engine telemetry in AI Rewrite Settings.",
-  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.7/patches-1.0.7.mpp",
+  "created_at": "2026-12-21T14:45:00",
+  "description": "v1.0.8: Added 1-step Undo Last Rewrite (in quick menu & auto-send countdown chip), 1.5s cancelable Auto-Send safety delay, long-press Quick Style Presets (Formal, Casual, Shorter, Longer, Emojify, Translate with configurable language), and automatic background TTS pre-caching for all presets.",
+  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.8/patches-1.0.8.mpp",
   "signature_download_url": "",
-  "version": "1.0.7"
+  "version": "1.0.8"
 }

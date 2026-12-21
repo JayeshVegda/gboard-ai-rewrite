@@ -15,13 +15,19 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -34,7 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class RamblerTtsAudioSynthesizer {
     private static final String TAG = "GboardAiRewrite";
     private static final String CACHE_DIR_NAME = "ai_rewrite_tts";
-    private static final int MAX_CACHE_FILES = 24;
+    private static final int MAX_CACHE_FILES = 32;
     private static final int TARGET_SAMPLE_RATE = 16000;
     private static final float SPEECH_RATE = 1.65f;
     private static final long INIT_TIMEOUT_MS = 6000L;
@@ -53,6 +59,13 @@ public final class RamblerTtsAudioSynthesizer {
     private static volatile CompletableFuture<Boolean> ttsInitFuture;
     private static final Map<String, CompletableFuture<Void>> IN_FLIGHT_UTTERANCES =
             new ConcurrentHashMap<>();
+    private static final ExecutorService PREWARM_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "ai-rewrite-tts-prewarm");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final Set<String> QUEUED_PREWARM_KEYS =
+            ConcurrentHashMap.newKeySet();
 
     private RamblerTtsAudioSynthesizer() {
     }
@@ -109,25 +122,92 @@ public final class RamblerTtsAudioSynthesizer {
     }
 
     /**
+     * Quietly warms the active prompt plus all quick presets into the on-disk PCM cache when the
+     * keyboard opens so subsequent 1-tap or preset rewrites hit disk with ~0 ms TTS wait.
+     */
+    public static void prewarmActiveAndPresetsAsync(Context context) {
+        if (context == null) {
+            return;
+        }
+        if (!PromptConfigStore.BACKEND_RAMBLER_TTS.equals(
+                PromptConfigStore.readRewriteBackend(context))) {
+            return;
+        }
+        List<String> instructions = new ArrayList<>();
+        PromptConfigStore.ActivePrompt active = PromptConfigStore.resolveActivePrompt(context);
+        if (active != null && active.instruction != null) {
+            instructions.add(active.instruction);
+        }
+        for (PromptConfigStore.PresetPrompt preset : PromptConfigStore.readQuickPresets(context)) {
+            if (preset != null && preset.instruction != null) {
+                instructions.add(preset.instruction);
+            }
+        }
+        prewarmInstructionsAsync(context, instructions);
+    }
+
+    /**
      * Quietly warms the on-disk PCM cache when a user selects or saves a prompt.
      */
     public static void prewarmAsync(Context context, String instruction) {
-        if (context == null) {
+        if (context == null || instruction == null) {
+            return;
+        }
+        prewarmInstructionsAsync(context, Arrays.asList(instruction));
+    }
+
+    private static void prewarmInstructionsAsync(Context context, List<String> instructions) {
+        if (context == null || instructions == null || instructions.isEmpty()) {
             return;
         }
         final Context appContext = context.getApplicationContext() != null
                 ? context.getApplicationContext()
                 : context;
-        final String spoken = buildSpokenCommand(instruction);
-        Thread t = new Thread(() -> {
-            try {
-                synthesize16kMonoPcm(appContext, spoken);
-            } catch (Throwable ignored) {
-                // Prewarm is best-effort only.
+        final Set<String> toWarm = new LinkedHashSet<>();
+        for (String instr : instructions) {
+            if (instr == null || instr.trim().isEmpty()) {
+                continue;
             }
-        }, "ai-rewrite-tts-prewarm");
-        t.setDaemon(true);
-        t.start();
+            String spoken = buildSpokenCommand(instr);
+            if (!isCached(appContext, spoken)) {
+                String key = cacheKeyForPhrase(spoken);
+                if (QUEUED_PREWARM_KEYS.add(key)) {
+                    toWarm.add(spoken);
+                }
+            }
+        }
+        if (toWarm.isEmpty()) {
+            return;
+        }
+        PREWARM_EXECUTOR.execute(() -> {
+            for (String spoken : toWarm) {
+                String key = cacheKeyForPhrase(spoken);
+                try {
+                    synthesize16kMonoPcm(appContext, spoken);
+                } catch (Throwable ignored) {
+                    // Prewarm is best-effort only.
+                } finally {
+                    QUEUED_PREWARM_KEYS.remove(key);
+                }
+            }
+        });
+    }
+
+    static boolean isCached(Context context, String spokenPhrase) {
+        if (context == null || spokenPhrase == null) {
+            return false;
+        }
+        String phrase = spokenPhrase.trim();
+        if (phrase.isEmpty()) {
+            return false;
+        }
+        File cacheDir = new File(context.getCacheDir(), CACHE_DIR_NAME);
+        File pcmFile = new File(cacheDir, cacheKeyForPhrase(phrase) + ".pcm");
+        return pcmFile.isFile() && pcmFile.length() >= 6400;
+    }
+
+    private static String cacheKeyForPhrase(String phrase) {
+        return sha256Hex("v2|" + SPEECH_RATE + "|" + phrase);
     }
 
     /**
@@ -149,7 +229,7 @@ public final class RamblerTtsAudioSynthesizer {
             throw new IOException("Failed creating TTS cache directory");
         }
 
-        String key = sha256Hex("v2|" + SPEECH_RATE + "|" + phrase);
+        String key = cacheKeyForPhrase(phrase);
         File pcmFile = new File(cacheDir, key + ".pcm");
         byte[] cached = readExistingPcm(pcmFile);
         if (cached != null && cached.length >= 6400) {

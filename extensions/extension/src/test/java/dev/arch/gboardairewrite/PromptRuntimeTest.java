@@ -376,6 +376,84 @@ public class PromptRuntimeTest {
         assertEquals("Rewrite all existing text using my custom instruction.", longCmd);
     }
 
+    @Test
+    public void undoLastRewriteRestoresOriginalTextAndRejectsIfEdited() {
+        var ctx = RuntimeEnvironment.getApplication();
+        EditText editText = new EditText(ctx);
+        editText.setText("hey whats up");
+        editText.setSelection(editText.getText().length());
+
+        EditorInfo editorInfo = new EditorInfo();
+        editorInfo.inputType = android.text.InputType.TYPE_CLASS_TEXT;
+        editorInfo.packageName = "org.thoughtcrime.securesms";
+        BaseInputConnection ic = new BaseInputConnection(editText, true) {
+            @Override
+            public Editable getEditable() {
+                return editText.getText();
+            }
+        };
+
+        InputMethodService fakeIms = new InputMethodService() {
+            @Override
+            public InputConnection getCurrentInputConnection() {
+                return ic;
+            }
+
+            @Override
+            public EditorInfo getCurrentInputEditorInfo() {
+                return editorInfo;
+            }
+        };
+
+        AiRewriteSessionManager.onStartInputView(fakeIms, editorInfo);
+        AiRewriteSessionManager.CaptureResult capture = AiRewriteSessionManager.captureFullText();
+        assertNotNull(capture.snapshot);
+        assertTrue(AiRewriteSessionManager.applyRewriteResult(
+                capture.snapshot, "Hello, how are you doing?"));
+        AiRewriteSessionManager.clearActiveRequest(capture.snapshot.requestId);
+
+        assertTrue(AiRewriteSessionManager.canUndoLastRewrite());
+        assertNotNull(AiRewriteSessionManager.peekUndoRecord());
+        assertEquals("hey whats up", AiRewriteSessionManager.peekUndoRecord().originalText);
+
+        // User edits text manually -> undo must safely reject instead of clobbering edits.
+        editText.setText("Hello, how are you doing? Extra manual note");
+        assertFalse(AiRewriteSessionManager.canUndoLastRewrite());
+        assertFalse(AiRewriteSessionManager.undoLastRewrite().ok);
+
+        // Restoring rewritten text allows single-step undo back to original.
+        editText.setText("Hello, how are you doing?");
+        assertTrue(AiRewriteSessionManager.canUndoLastRewrite());
+        assertTrue(AiRewriteSessionManager.undoLastRewrite().ok);
+        assertEquals("hey whats up", editText.getText().toString());
+        assertFalse(AiRewriteSessionManager.canUndoLastRewrite());
+    }
+
+    @Test
+    public void autoSendDelayAndQuickPresetsPersistAndFormatCleanly() {
+        var ctx = RuntimeEnvironment.getApplication();
+        assertEquals(PromptConfigStore.AUTO_SEND_DELAY_SHORT, PromptConfigStore.readAutoSendDelayMs(ctx));
+        assertTrue(PromptConfigStore.writeAutoSendDelayMs(ctx, PromptConfigStore.AUTO_SEND_DELAY_INSTANT));
+        assertEquals(PromptConfigStore.AUTO_SEND_DELAY_INSTANT, PromptConfigStore.readAutoSendDelayMs(ctx));
+        assertTrue(PromptConfigStore.writeAutoSendDelayMs(ctx, PromptConfigStore.AUTO_SEND_DELAY_LONG));
+        assertEquals(PromptConfigStore.AUTO_SEND_DELAY_LONG, PromptConfigStore.readAutoSendDelayMs(ctx));
+
+        assertEquals("Spanish", PromptConfigStore.readTranslateLanguage(ctx));
+        assertEquals("Hindi", PromptConfigStore.cycleTranslateLanguage(ctx));
+        assertEquals("Hindi", PromptConfigStore.readTranslateLanguage(ctx));
+
+        List<PromptConfigStore.PresetPrompt> presets = PromptConfigStore.readQuickPresets(ctx);
+        assertEquals(6, presets.size());
+        assertEquals("Formal", presets.get(0).label);
+        assertEquals("Translate (Hindi)", presets.get(5).label);
+        assertTrue(presets.get(5).instruction.contains("Hindi"));
+
+        for (PromptConfigStore.PresetPrompt p : presets) {
+            String spoken = RamblerTtsAudioSynthesizer.buildSpokenCommand(p.instruction);
+            assertFalse(spoken.isEmpty());
+        }
+    }
+
     private static void writeShortLE(ByteArrayOutputStream out, int v) {
         out.write(v & 0xFF);
         out.write((v >>> 8) & 0xFF);

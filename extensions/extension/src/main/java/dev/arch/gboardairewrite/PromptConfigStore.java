@@ -32,6 +32,17 @@ public final class PromptConfigStore {
     public static final String PREF_KEY_REWRITE_STYLE = "pref_rewrite_style";
     public static final String PREF_KEY_AUTO_SEND_MODE = "pref_rewrite_auto_send_mode";
     public static final String PREF_KEY_LAST_ACTIVE_SEND_MODE = "pref_rewrite_last_active_send_mode";
+    public static final String PREF_KEY_AUTO_SEND_DELAY_MS = "pref_rewrite_auto_send_delay_ms";
+    public static final String PREF_KEY_TRANSLATE_LANGUAGE = "pref_rewrite_translate_language";
+
+    public static final int AUTO_SEND_DELAY_INSTANT = 0;
+    public static final int AUTO_SEND_DELAY_SHORT = 1500;
+    public static final int AUTO_SEND_DELAY_LONG = 2500;
+
+    public static final String DEFAULT_TRANSLATE_LANGUAGE = "Spanish";
+    public static final String[] TRANSLATE_LANGUAGES = {
+            "Spanish", "Hindi", "Gujarati", "French", "German", "Japanese"
+    };
 
     public static final String BACKEND_RAMBLER_TTS = "rambler_tts";
     public static final String BACKEND_WRITING_TOOLS = "writing_tools";
@@ -85,6 +96,18 @@ public final class PromptConfigStore {
             this.label = label;
             this.instruction = instruction;
             this.source = source;
+        }
+    }
+
+    public static final class PresetPrompt {
+        public final String id;
+        public final String label;
+        public final String instruction;
+
+        public PresetPrompt(String id, String label, String instruction) {
+            this.id = id;
+            this.label = label;
+            this.instruction = instruction;
         }
     }
 
@@ -163,6 +186,10 @@ public final class PromptConfigStore {
                     editor.putString(entry.getKey(), s);
                 } else if (val instanceof Boolean b) {
                     editor.putBoolean(entry.getKey(), b);
+                } else if (val instanceof Integer i) {
+                    editor.putInt(entry.getKey(), i);
+                } else if (val instanceof Long l) {
+                    editor.putLong(entry.getKey(), l);
                 }
             }
             editor.commit();
@@ -403,6 +430,101 @@ public final class PromptConfigStore {
             return "Always hit Enter key";
         }
         return "Off (replace text only)";
+    }
+
+    public static int readAutoSendDelayMs(Context context) {
+        SharedPreferences prefs = ownPrefs(context);
+        if (prefs == null) {
+            return AUTO_SEND_DELAY_SHORT;
+        }
+        return normalizeAutoSendDelayMs(
+                prefs.getInt(PREF_KEY_AUTO_SEND_DELAY_MS, AUTO_SEND_DELAY_SHORT));
+    }
+
+    public static boolean writeAutoSendDelayMs(Context context, int delayMs) {
+        int normalized = normalizeAutoSendDelayMs(delayMs);
+        return commitOwnPref(context, e -> e.putInt(PREF_KEY_AUTO_SEND_DELAY_MS, normalized));
+    }
+
+    public static int normalizeAutoSendDelayMs(int delayMs) {
+        if (delayMs <= 0) {
+            return AUTO_SEND_DELAY_INSTANT;
+        }
+        if (delayMs >= 2000) {
+            return AUTO_SEND_DELAY_LONG;
+        }
+        return AUTO_SEND_DELAY_SHORT;
+    }
+
+    public static String autoSendDelayLabel(int delayMs) {
+        int norm = normalizeAutoSendDelayMs(delayMs);
+        if (norm == AUTO_SEND_DELAY_INSTANT) {
+            return "Instant (0s)";
+        }
+        if (norm == AUTO_SEND_DELAY_LONG) {
+            return "2.5s safety delay";
+        }
+        return "1.5s safety delay";
+    }
+
+    public static String readTranslateLanguage(Context context) {
+        SharedPreferences prefs = ownPrefs(context);
+        if (prefs == null) {
+            return DEFAULT_TRANSLATE_LANGUAGE;
+        }
+        String raw = safeTrim(prefs.getString(PREF_KEY_TRANSLATE_LANGUAGE, DEFAULT_TRANSLATE_LANGUAGE));
+        return raw.isEmpty() ? DEFAULT_TRANSLATE_LANGUAGE : raw;
+    }
+
+    public static boolean writeTranslateLanguage(Context context, String language) {
+        String clean = safeTrim(language);
+        if (clean.isEmpty()) {
+            return false;
+        }
+        return commitOwnPref(context, e -> e.putString(PREF_KEY_TRANSLATE_LANGUAGE, clean));
+    }
+
+    public static String cycleTranslateLanguage(Context context) {
+        String current = readTranslateLanguage(context);
+        String next = TRANSLATE_LANGUAGES[0];
+        for (int i = 0; i < TRANSLATE_LANGUAGES.length; i++) {
+            if (TRANSLATE_LANGUAGES[i].equalsIgnoreCase(current)) {
+                next = TRANSLATE_LANGUAGES[(i + 1) % TRANSLATE_LANGUAGES.length];
+                break;
+            }
+        }
+        writeTranslateLanguage(context, next);
+        return next;
+    }
+
+    public static List<PresetPrompt> readQuickPresets(Context context) {
+        String translateLang = readTranslateLanguage(context);
+        List<PresetPrompt> list = new ArrayList<PresetPrompt>(6);
+        list.add(new PresetPrompt(
+                "formal",
+                "Formal",
+                "Rewrite in a formal, polite, professional tone while keeping the same meaning."));
+        list.add(new PresetPrompt(
+                "casual",
+                "Casual",
+                "Rewrite in a relaxed, friendly, natural casual tone while keeping the same meaning."));
+        list.add(new PresetPrompt(
+                "shorter",
+                "Shorter",
+                "Make this much shorter and concise while keeping the core meaning."));
+        list.add(new PresetPrompt(
+                "longer",
+                "Longer",
+                "Make this a bit longer and slightly more detailed while keeping the same meaning."));
+        list.add(new PresetPrompt(
+                "emojify",
+                "Emojify",
+                "Rewrite naturally and add a few fitting emojis without overdoing it."));
+        list.add(new PresetPrompt(
+                "translate",
+                "Translate (" + translateLang + ")",
+                "Translate this naturally into " + translateLang + "."));
+        return list;
     }
 
     public static String rewriteStyleLabel(String style) {

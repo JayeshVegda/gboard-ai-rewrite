@@ -31,6 +31,43 @@ public final class AiRewriteSessionManager {
     private static WeakReference<InputMethodService> serviceRef = new WeakReference<>(null);
     private static long sessionGeneration = 0L;
     private static long activeRequestId = 0L;
+    private static LastRewriteRecord lastRewriteRecord;
+
+    public static final class LastRewriteRecord {
+        public final String originalText;
+        public final String rewrittenText;
+        public final String targetPackage;
+        public final long timestampMs;
+
+        LastRewriteRecord(
+                String originalText,
+                String rewrittenText,
+                String targetPackage,
+                long timestampMs) {
+            this.originalText = originalText;
+            this.rewrittenText = rewrittenText;
+            this.targetPackage = targetPackage;
+            this.timestampMs = timestampMs;
+        }
+    }
+
+    public static final class UndoResult {
+        public final boolean ok;
+        public final String errorMessage;
+
+        private UndoResult(boolean ok, String errorMessage) {
+            this.ok = ok;
+            this.errorMessage = errorMessage;
+        }
+
+        static UndoResult ok() {
+            return new UndoResult(true, null);
+        }
+
+        static UndoResult fail(String message) {
+            return new UndoResult(false, message);
+        }
+    }
 
     public static final class TextSnapshot {
         public final long generation;
@@ -92,7 +129,7 @@ public final class AiRewriteSessionManager {
                     serviceRef = new WeakReference<>(ims);
                 }
                 OneTapRewriteButtonController.onInputViewStarted(ims, editorInfo);
-                RamblerTtsAudioSynthesizer.prewarmActivePromptAsync(ims);
+                RamblerTtsAudioSynthesizer.prewarmActiveAndPresetsAsync(ims);
             }
         } catch (Throwable err) {
             Log.w(TAG, "onStartInputView failed", err);
@@ -267,7 +304,101 @@ public final class AiRewriteSessionManager {
                 return false;
             }
         }
-        return replaceAllText(ic, current, rewritten);
+        boolean replaced = replaceAllText(ic, current, rewritten);
+        if (replaced) {
+            String pkg = snapshot.editorInfo != null ? snapshot.editorInfo.packageName : null;
+            synchronized (LOCK) {
+                lastRewriteRecord = new LastRewriteRecord(
+                        snapshot.fullText,
+                        rewritten,
+                        pkg,
+                        SystemClock.elapsedRealtime());
+            }
+        }
+        return replaced;
+    }
+
+    public static LastRewriteRecord peekUndoRecord() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            return null;
+        }
+        final InputMethodService service;
+        final LastRewriteRecord record;
+        synchronized (LOCK) {
+            service = serviceRef.get();
+            record = lastRewriteRecord;
+        }
+        if (service == null || record == null) {
+            return null;
+        }
+        InputConnection ic = service.getCurrentInputConnection();
+        EditorInfo info = service.getCurrentInputEditorInfo();
+        if (ic == null || !isRewriteAvailableForEditor(info)) {
+            return null;
+        }
+        if (record.targetPackage != null
+                && info != null
+                && info.packageName != null
+                && !record.targetPackage.equals(info.packageName)) {
+            return null;
+        }
+        ReadOutcome current = readFullTextFromConnection(ic);
+        if (current.truncated || current.fullText == null) {
+            return null;
+        }
+        if (!current.fullText.equals(record.rewrittenText)
+                && !current.fullText.trim().equals(record.rewrittenText.trim())) {
+            return null;
+        }
+        return record;
+    }
+
+    public static boolean canUndoLastRewrite() {
+        return peekUndoRecord() != null;
+    }
+
+    public static UndoResult undoLastRewrite() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            return UndoResult.fail("Undo must run on main thread");
+        }
+        final InputMethodService service;
+        final LastRewriteRecord record;
+        synchronized (LOCK) {
+            service = serviceRef.get();
+            record = lastRewriteRecord;
+        }
+        if (service == null || record == null) {
+            return UndoResult.fail("Nothing to undo");
+        }
+        InputConnection ic = service.getCurrentInputConnection();
+        EditorInfo info = service.getCurrentInputEditorInfo();
+        if (ic == null || !isRewriteAvailableForEditor(info)) {
+            return UndoResult.fail("No active text field");
+        }
+        if (record.targetPackage != null
+                && info != null
+                && info.packageName != null
+                && !record.targetPackage.equals(info.packageName)) {
+            return UndoResult.fail("Switched app since last rewrite");
+        }
+        ReadOutcome current = readFullTextFromConnection(ic);
+        if (current.truncated || current.fullText == null) {
+            return UndoResult.fail("Unable to read current field text");
+        }
+        if (!current.fullText.equals(record.rewrittenText)
+                && !current.fullText.trim().equals(record.rewrittenText.trim())) {
+            return UndoResult.fail("Text edited since last rewrite");
+        }
+        boolean restored = replaceAllText(ic, current, record.originalText);
+        if (!restored) {
+            return UndoResult.fail("Failed restoring original text");
+        }
+        synchronized (LOCK) {
+            if (lastRewriteRecord == record) {
+                lastRewriteRecord = null;
+            }
+        }
+        return UndoResult.ok();
     }
 
     /**

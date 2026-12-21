@@ -40,6 +40,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -63,11 +64,14 @@ public final class OneTapRewriteButtonController {
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final Object ATTACH_TOKEN = new Object();
+    private static final Object AUTO_SEND_TOKEN = new Object();
 
     private static WeakReference<InputMethodService> activeService = new WeakReference<>(null);
     private static WeakReference<ViewGroup> observedHeaderHolder = new WeakReference<>(null);
     private static WeakReference<FrameLayout> activeButton = new WeakReference<>(null);
     private static WeakReference<View> activePowerKey = new WeakReference<>(null);
+    private static WeakReference<PopupWindow> pendingSendPopup = new WeakReference<>(null);
+    private static volatile boolean pendingAutoSend = false;
     private static ViewGroup.OnHierarchyChangeListener headerHierarchyListener;
     private static View.OnLayoutChangeListener headerLayoutListener;
     private static ViewTreeObserver.OnPreDrawListener headerPreDrawListener;
@@ -111,6 +115,7 @@ public final class OneTapRewriteButtonController {
 
     public static void onInputEnded() {
         MAIN_HANDLER.removeCallbacksAndMessages(ATTACH_TOKEN);
+        cancelPendingAutoSend();
         FrameLayout btn = activeButton.get();
         if (btn != null) {
             setLoadingState(btn, false);
@@ -119,10 +124,32 @@ public final class OneTapRewriteButtonController {
 
     public static void onServiceDestroyed() {
         MAIN_HANDLER.removeCallbacksAndMessages(ATTACH_TOKEN);
+        cancelPendingAutoSend();
         detachHeaderListeners();
         activeButton.clear();
         activePowerKey.clear();
         activeService.clear();
+    }
+
+    public static boolean cancelPendingAutoSend() {
+        MAIN_HANDLER.removeCallbacksAndMessages(AUTO_SEND_TOKEN);
+        boolean wasPending = pendingAutoSend;
+        pendingAutoSend = false;
+        PopupWindow popup = pendingSendPopup.get();
+        pendingSendPopup = new WeakReference<>(null);
+        if (popup != null) {
+            try {
+                if (popup.isShowing()) {
+                    popup.dismiss();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        FrameLayout btn = activeButton.get();
+        if (btn != null && !AiRewriteSessionManager.isRequestActive()) {
+            setLoadingState(btn, false);
+        }
+        return wasPending;
     }
 
     private static void scheduleAttach(InputMethodService service, int attempt) {
@@ -592,10 +619,28 @@ public final class OneTapRewriteButtonController {
 
     private static void onRewriteClicked(FrameLayout btn) {
         btn.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        if (cancelPendingAutoSend()) {
+            showToast(btn.getContext(), "Auto-send cancelled (text kept)");
+            return;
+        }
         if (AiRewriteSessionManager.isRequestActive()) {
             NativeRewriteBridge.cancelInFlight();
             setLoadingState(btn, false);
             return;
+        }
+
+        Context ctx = btn.getContext();
+        PromptConfigStore.ActivePrompt prompt = PromptConfigStore.resolveActivePrompt(ctx);
+        runRewriteWithInstruction(btn, prompt.instruction);
+    }
+
+    private static void runRewriteWithInstruction(FrameLayout btn, String instruction) {
+        if (btn == null || instruction == null || instruction.trim().isEmpty()) {
+            return;
+        }
+        cancelPendingAutoSend();
+        if (AiRewriteSessionManager.isRequestActive()) {
+            NativeRewriteBridge.cancelInFlight();
         }
 
         AiRewriteSessionManager.CaptureResult capture = AiRewriteSessionManager.captureFullText();
@@ -605,13 +650,12 @@ public final class OneTapRewriteButtonController {
         }
 
         Context ctx = btn.getContext();
-        PromptConfigStore.ActivePrompt prompt = PromptConfigStore.resolveActivePrompt(ctx);
         setLoadingState(btn, true);
 
         NativeRewriteBridge.executeRewrite(
                 ctx,
                 capture.snapshot,
-                prompt.instruction,
+                instruction,
                 new NativeRewriteBridge.RewriteCallback() {
                     @Override
                     public void onSuccess(String rewrittenText) {
@@ -624,8 +668,8 @@ public final class OneTapRewriteButtonController {
                         }
                         String autoSendMode = PromptConfigStore.readAutoSendMode(ctx);
                         if (!PromptConfigStore.AUTO_SEND_OFF.equals(autoSendMode)) {
-                            MAIN_HANDLER.postDelayed(() -> AiRewriteSessionManager.dispatchAutoSend(
-                                    capture.snapshot, autoSendMode), 50L);
+                            scheduleAutoSendWithOptionalCancel(
+                                    btn, capture.snapshot, autoSendMode);
                         }
                     }
 
@@ -640,6 +684,103 @@ public final class OneTapRewriteButtonController {
                         setLoadingState(btn, false);
                     }
                 });
+    }
+
+    private static void scheduleAutoSendWithOptionalCancel(
+            FrameLayout btn,
+            AiRewriteSessionManager.TextSnapshot snapshot,
+            String autoSendMode) {
+        Context ctx = btn.getContext();
+        int delayMs = PromptConfigStore.readAutoSendDelayMs(ctx);
+        if (delayMs <= 0) {
+            MAIN_HANDLER.postAtTime(() -> {
+                pendingAutoSend = false;
+                AiRewriteSessionManager.dispatchAutoSend(snapshot, autoSendMode);
+            }, AUTO_SEND_TOKEN, SystemClock.uptimeMillis() + 50L);
+            return;
+        }
+
+        pendingAutoSend = true;
+        btn.setContentDescription("Tap to cancel auto-send");
+        showAutoSendCancelPopup(btn, delayMs);
+        MAIN_HANDLER.postAtTime(() -> {
+            cancelPendingAutoSend();
+            AiRewriteSessionManager.dispatchAutoSend(snapshot, autoSendMode);
+        }, AUTO_SEND_TOKEN, SystemClock.uptimeMillis() + delayMs);
+    }
+
+    private static void showAutoSendCancelPopup(FrameLayout btn, int delayMs) {
+        try {
+            if (btn == null || !btn.isAttachedToWindow() || btn.getWindowToken() == null) {
+                return;
+            }
+            Context ctx = btn.getContext();
+            AiRewriteTheme.Palette pal = AiRewriteTheme.palette(ctx);
+
+            LinearLayout chip = new LinearLayout(ctx);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(pal.accentContainer);
+            bg.setCornerRadius(AiRewriteTheme.dpf(ctx, 20f));
+            bg.setStroke(dp(ctx, 1), pal.accent);
+            chip.setBackground(bg);
+            chip.setElevation(AiRewriteTheme.dpf(ctx, 6f));
+
+            String secLabel = String.format(java.util.Locale.US, "%.1fs", delayMs / 1000.0);
+            TextView cancelTv = new TextView(ctx);
+            cancelTv.setText("Sending in " + secLabel + "… Tap to cancel");
+            cancelTv.setTextColor(pal.onAccentContainer);
+            cancelTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            cancelTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            cancelTv.setClickable(true);
+            cancelTv.setFocusable(true);
+            cancelTv.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                cancelPendingAutoSend();
+                showToast(ctx, "Auto-send cancelled");
+            });
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cLp.rightMargin = dp(ctx, 8);
+            chip.addView(cancelTv, cLp);
+
+            TextView undoTv = new TextView(ctx);
+            undoTv.setText("Undo");
+            undoTv.setTextColor(AiRewriteTheme.contrastOnAccent(pal.accent, pal.isDark));
+            undoTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            undoTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            undoTv.setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 10), dp(ctx, 4));
+            undoTv.setBackground(AiRewriteTheme.pillBackground(
+                    ctx, pal.accent, Color.TRANSPARENT, pal.pressed, 12));
+            undoTv.setClickable(true);
+            undoTv.setFocusable(true);
+            undoTv.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                cancelPendingAutoSend();
+                AiRewriteSessionManager.UndoResult res = AiRewriteSessionManager.undoLastRewrite();
+                showToast(ctx, res.ok ? "Undid rewrite & cancelled send" : res.errorMessage);
+            });
+            chip.addView(undoTv);
+
+            PopupWindow popup = new PopupWindow(
+                    chip,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    false);
+            popup.setTouchable(true);
+            popup.setOutsideTouchable(false);
+            popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            pendingSendPopup = new WeakReference<>(popup);
+
+            int[] loc = new int[2];
+            btn.getLocationInWindow(loc);
+            int yPos = loc[1] > dp(ctx, 56) ? loc[1] - dp(ctx, 48) : Math.max(dp(ctx, 8), loc[1]);
+            popup.showAtLocation(btn, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, yPos);
+        } catch (Throwable err) {
+            Log.w(TAG, "Unable to show auto-send cancel popup", err);
+        }
     }
 
     private static void showQuickMenuDialog(View anchorView) {
@@ -793,6 +934,111 @@ public final class OneTapRewriteButtonController {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         trLp.bottomMargin = dp12;
         sheet.addView(togglesRow, trLp);
+
+        // Undo Last Rewrite Banner (only shown when active field still matches last rewrite)
+        AiRewriteSessionManager.LastRewriteRecord undoRecord =
+                AiRewriteSessionManager.peekUndoRecord();
+        if (undoRecord != null) {
+            String preview = undoRecord.originalText.replaceAll("\\s+", " ").trim();
+            if (preview.length() > 48) {
+                preview = preview.substring(0, 48) + "…";
+            }
+            LinearLayout undoCard = new LinearLayout(ctx);
+            undoCard.setOrientation(LinearLayout.VERTICAL);
+            undoCard.setPadding(dp14, dp(ctx, 10), dp14, dp(ctx, 10));
+            undoCard.setBackground(AiRewriteTheme.pillBackground(
+                    ctx, pal.accentContainer, pal.accent, pal.pressed, 16));
+            undoCard.setClickable(true);
+            undoCard.setFocusable(true);
+
+            TextView undoTitle = new TextView(ctx);
+            undoTitle.setText("↩ Undo last rewrite");
+            undoTitle.setTextColor(pal.onAccentContainer);
+            undoTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            undoTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            undoCard.addView(undoTitle);
+
+            TextView undoSub = new TextView(ctx);
+            undoSub.setText("Restore: \"" + preview + "\"");
+            undoSub.setTextColor(pal.onAccentContainer);
+            undoSub.setAlpha(0.85f);
+            undoSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            undoSub.setSingleLine(true);
+            undoSub.setEllipsize(TextUtils.TruncateAt.END);
+            undoCard.addView(undoSub);
+
+            undoCard.setOnClickListener(v -> {
+                cancelPendingAutoSend();
+                AiRewriteSessionManager.UndoResult res =
+                        AiRewriteSessionManager.undoLastRewrite();
+                showToast(ctx, res.ok ? "Restored original text" : res.errorMessage);
+                if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+            });
+            LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            uLp.bottomMargin = dp12;
+            sheet.addView(undoCard, uLp);
+        }
+
+        // One-Off Style Presets Grid (2 rows x 3 columns)
+        List<PromptConfigStore.PresetPrompt> presets = PromptConfigStore.readQuickPresets(ctx);
+        if (!presets.isEmpty()) {
+            TextView presetLabel = new TextView(ctx);
+            presetLabel.setText("Quick Style (1-tap rewrite · hold Translate to switch language)");
+            presetLabel.setTextColor(pal.secondary);
+            presetLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            LinearLayout.LayoutParams plLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            plLp.bottomMargin = dp(ctx, 6);
+            sheet.addView(presetLabel, plLp);
+
+            final int cols = 3;
+            for (int r = 0; r < presets.size(); r += cols) {
+                LinearLayout row = new LinearLayout(ctx);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                for (int c = 0; c < cols; c++) {
+                    int pIdx = r + c;
+                    if (pIdx < presets.size()) {
+                        PromptConfigStore.PresetPrompt preset = presets.get(pIdx);
+                        TextView chip = buildQuickPill(ctx, pal, preset.label, false);
+                        chip.setEllipsize(TextUtils.TruncateAt.END);
+                        chip.setOnClickListener(v -> {
+                            if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+                            FrameLayout targetBtn = anchorView instanceof FrameLayout
+                                    ? (FrameLayout) anchorView
+                                    : activeButton.get();
+                            if (targetBtn != null) {
+                                runRewriteWithInstruction(targetBtn, preset.instruction);
+                            }
+                        });
+                        if ("translate".equals(preset.id)) {
+                            chip.setOnLongClickListener(v -> {
+                                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                                String nextLang = PromptConfigStore.cycleTranslateLanguage(ctx);
+                                chip.setText("Translate (" + nextLang + ")");
+                                RamblerTtsAudioSynthesizer.prewarmActiveAndPresetsAsync(ctx);
+                                showToast(ctx, "Translate language: " + nextLang);
+                                return true;
+                            });
+                        }
+                        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                        if (c < cols - 1) {
+                            cLp.rightMargin = dp(ctx, 6);
+                        }
+                        row.addView(chip, cLp);
+                    } else {
+                        View spacer = new View(ctx);
+                        row.addView(spacer, new LinearLayout.LayoutParams(
+                                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    }
+                }
+                LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rowLp.bottomMargin = (r + cols < presets.size()) ? dp(ctx, 6) : dp12;
+                sheet.addView(row, rowLp);
+            }
+        }
 
         // Scrollable Prompt Cards
         ScrollView scroll = new ScrollView(ctx);

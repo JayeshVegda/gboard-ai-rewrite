@@ -86,7 +86,9 @@ public final class AiRewriteSettingsActivity extends Activity {
         List<PromptConfigStore.RamblerPrompt> ramblerPrompts =
                 PromptConfigStore.readRamblerSavedPrompts(this);
         String style = PromptConfigStore.readRewriteStyle(this);
+        String translateLang = PromptConfigStore.readTranslateLanguage(this);
         String autoSendMode = PromptConfigStore.readAutoSendMode(this);
+        int autoSendDelayMs = PromptConfigStore.readAutoSendDelayMs(this);
         boolean autoSendOn = !PromptConfigStore.AUTO_SEND_OFF.equals(autoSendMode);
 
         // 1. Master Toggle Card (Show / Hide ✨ button beside Mic)
@@ -189,6 +191,11 @@ public final class AiRewriteSettingsActivity extends Activity {
         contentContainer.addView(AiRewriteTheme.sectionHeader(this, palette, "Rewrite Strength"));
         addStyleSelectorCard(style);
 
+        // 4b. Quick Preset Translate Language
+        contentContainer.addView(AiRewriteTheme.sectionHeader(
+                this, palette, "Quick Preset: Translate Language"));
+        addTranslateLanguageCard(translateLang);
+
         // 5. After Rewrite (Auto-Send / Hit Enter)
         contentContainer.addView(AiRewriteTheme.sectionHeader(
                 this, palette, "After Rewrite (Auto-Send / Enter)"));
@@ -239,6 +246,11 @@ public final class AiRewriteSettingsActivity extends Activity {
                     PromptConfigStore.writeAutoSendMode(this, PromptConfigStore.AUTO_SEND_ENTER);
                     renderContent();
                 });
+
+        // 6. Auto-Send Safety Countdown Delay
+        contentContainer.addView(AiRewriteTheme.sectionHeader(
+                this, palette, "Auto-Send Safety Delay"));
+        addAutoSendDelayCard(autoSendDelayMs);
     }
 
     private void addInfoHeroCard(PromptConfigStore.ActivePrompt active, String backend) {
@@ -507,6 +519,142 @@ public final class AiRewriteSettingsActivity extends Activity {
             LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
             if (i < styles.length - 1) {
+                pLp.rightMargin = AiRewriteTheme.dp(this, 8);
+            }
+            pillRow.addView(pill, pLp);
+        }
+        card.addView(pillRow);
+        contentContainer.addView(card, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void addTranslateLanguageCard(String activeLang) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        int dp16 = AiRewriteTheme.dp(this, 16);
+        int dp12 = AiRewriteTheme.dp(this, 12);
+        card.setPadding(dp16, dp12, dp16, dp12);
+        card.setBackground(AiRewriteTheme.groupedCardBackground(
+                this, palette, AiRewriteTheme.CardPosition.SINGLE, false));
+
+        TextView desc = new TextView(this);
+        desc.setText("Target language for the long-press Translate preset (pre-cached automatically for fast Rambler TTS).");
+        desc.setTextColor(palette.secondary);
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        LinearLayout.LayoutParams descLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        descLp.bottomMargin = AiRewriteTheme.dp(this, 10);
+        card.addView(desc, descLp);
+
+        String[] langs = PromptConfigStore.TRANSLATE_LANGUAGES;
+        final int cols = 3;
+        for (int r = 0; r < langs.length; r += cols) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < cols; c++) {
+                int idx = r + c;
+                if (idx < langs.length) {
+                    final String lang = langs[idx];
+                    boolean selected = lang.equalsIgnoreCase(activeLang);
+                    TextView pill = new TextView(this);
+                    pill.setText(lang);
+                    pill.setGravity(Gravity.CENTER);
+                    pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                    pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                    pill.setTextColor(selected
+                            ? AiRewriteTheme.contrastOnAccent(palette.accent, palette.isDark)
+                            : palette.primary);
+                    pill.setPadding(AiRewriteTheme.dp(this, 6), AiRewriteTheme.dp(this, 9),
+                            AiRewriteTheme.dp(this, 6), AiRewriteTheme.dp(this, 9));
+                    pill.setBackground(AiRewriteTheme.pillBackground(
+                            this,
+                            selected ? palette.accent : palette.surfaceAlt,
+                            selected ? Color.TRANSPARENT : palette.stroke,
+                            palette.pressed,
+                            16));
+                    pill.setClickable(true);
+                    pill.setFocusable(true);
+                    pill.setOnClickListener(v -> {
+                        PromptConfigStore.writeTranslateLanguage(this, lang);
+                        RamblerTtsAudioSynthesizer.prewarmActiveAndPresetsAsync(this);
+                        renderContent();
+                    });
+                    LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
+                    if (c < cols - 1) {
+                        pLp.rightMargin = AiRewriteTheme.dp(this, 8);
+                    }
+                    row.addView(pill, pLp);
+                } else {
+                    row.addView(new View(this), new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+                }
+            }
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (r + cols < langs.length) {
+                rowLp.bottomMargin = AiRewriteTheme.dp(this, 8);
+            }
+            card.addView(row, rowLp);
+        }
+        contentContainer.addView(card, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void addAutoSendDelayCard(int activeDelayMs) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        int dp16 = AiRewriteTheme.dp(this, 16);
+        int dp12 = AiRewriteTheme.dp(this, 12);
+        card.setPadding(dp16, dp12, dp16, dp12);
+        card.setBackground(AiRewriteTheme.groupedCardBackground(
+                this, palette, AiRewriteTheme.CardPosition.SINGLE, false));
+
+        TextView desc = new TextView(this);
+        desc.setText("Gives you time to tap Cancel or Undo before Auto-Send delivers the message.");
+        desc.setTextColor(palette.secondary);
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        LinearLayout.LayoutParams descLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        descLp.bottomMargin = AiRewriteTheme.dp(this, 10);
+        card.addView(desc, descLp);
+
+        LinearLayout pillRow = new LinearLayout(this);
+        pillRow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] delays = {
+                PromptConfigStore.AUTO_SEND_DELAY_INSTANT,
+                PromptConfigStore.AUTO_SEND_DELAY_SHORT,
+                PromptConfigStore.AUTO_SEND_DELAY_LONG
+        };
+        String[] labels = {"Instant (0s)", "1.5s Delay", "2.5s Delay"};
+        for (int i = 0; i < delays.length; i++) {
+            final int dVal = delays[i];
+            boolean selected = dVal == activeDelayMs;
+            TextView pill = new TextView(this);
+            pill.setText(labels[i]);
+            pill.setGravity(Gravity.CENTER);
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            pill.setTextColor(selected
+                    ? AiRewriteTheme.contrastOnAccent(palette.accent, palette.isDark)
+                    : palette.primary);
+            pill.setPadding(AiRewriteTheme.dp(this, 6), AiRewriteTheme.dp(this, 10),
+                    AiRewriteTheme.dp(this, 6), AiRewriteTheme.dp(this, 10));
+            pill.setBackground(AiRewriteTheme.pillBackground(
+                    this,
+                    selected ? palette.accent : palette.surfaceAlt,
+                    selected ? Color.TRANSPARENT : palette.stroke,
+                    palette.pressed,
+                    16));
+            pill.setClickable(true);
+            pill.setFocusable(true);
+            pill.setOnClickListener(v -> {
+                PromptConfigStore.writeAutoSendDelayMs(this, dVal);
+                renderContent();
+            });
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
+            if (i < delays.length - 1) {
                 pLp.rightMargin = AiRewriteTheme.dp(this, 8);
             }
             pillRow.addView(pill, pLp);
