@@ -1,0 +1,189 @@
+package dev.arch.gboardairewrite;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import android.inputmethodservice.InputMethodService;
+import android.text.Editable;
+import android.view.KeyEvent;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.widget.EditText;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+
+import java.util.ArrayList;
+import java.util.List;
+
+@RunWith(RobolectricTestRunner.class)
+public class PromptRuntimeTest {
+
+    @Test
+    public void buildRewritePromptIncludesDraftPrefillAndInstruction() {
+        String prompt = PromptBuilder.buildRewritePrompt(
+                "Hey, what color is your favorite?",
+                "Convert to British English");
+        assertTrue(prompt.contains("<CURRENT_DRAFT>\nHey, what color is your favorite?\n</CURRENT_DRAFT>"));
+        assertTrue(prompt.contains("<INSTRUCTION>Convert to British English</INSTRUCTION>"));
+        assertTrue(prompt.endsWith("<DRAFT>"));
+    }
+
+    @Test
+    public void extractRewrittenDraftHandlesNativeAndPrefilledResponses() {
+        assertEquals(
+                "Hey, what colour is your favourite?",
+                PromptBuilder.extractRewrittenDraft(
+                        "Hey, what colour is your favourite?</DRAFT>",
+                        new String[0],
+                        "Convert to British English"));
+
+        assertEquals(
+                "Hey, what colour is your favourite?",
+                PromptBuilder.extractRewrittenDraft(
+                        "<INSTRUCTION_CLASS>MODIFICATION</INSTRUCTION_CLASS>\n<DRAFT>Hey, what colour is your favourite?</DRAFT>",
+                        new String[]{"Hey, what colour is your favourite?"},
+                        "Convert to British English"));
+
+        assertNull(PromptBuilder.extractRewrittenDraft(
+                "Convert to British English.",
+                new String[]{"Convert to British English."},
+                "Convert to British English"));
+
+        assertNull(PromptBuilder.extractRewrittenDraft(
+                "I cannot help with that request.",
+                null,
+                "Convert to British English"));
+    }
+
+    @Test
+    public void promptConfigStoreAutoSelectsBritishPromptFromRamblerPrefs() {
+        var ctx = RuntimeEnvironment.getApplication();
+        String json = "["
+                + "{\"id\":\"1\",\"label\":\"Concise\",\"instruction\":\"Make it short\"},"
+                + "{\"id\":\"2\",\"label\":\"British Tone\",\"instruction\":\"Rewrite in proper British English.\"}"
+                + "]";
+        ctx.getSharedPreferences(PromptConfigStore.RAMBLER_PREF_FILE, 0)
+                .edit()
+                .putString(PromptConfigStore.RAMBLER_KEY_SAVED_PROMPTS, json)
+                .commit();
+
+        PromptConfigStore.ActivePrompt active = PromptConfigStore.resolveActivePrompt(ctx);
+        assertEquals("rambler_auto_british", active.source);
+        assertEquals("Rewrite in proper British English.", active.instruction);
+
+        assertTrue(PromptConfigStore.setCustomPromptMode(ctx, "Rewrite formally in UK English."));
+        PromptConfigStore.ActivePrompt custom = PromptConfigStore.resolveActivePrompt(ctx);
+        assertEquals("custom", custom.source);
+        assertEquals("Rewrite formally in UK English.", custom.instruction);
+
+        assertTrue(PromptConfigStore.setRamblerPromptMode(ctx, "1"));
+        PromptConfigStore.ActivePrompt picked = PromptConfigStore.resolveActivePrompt(ctx);
+        assertEquals("rambler_selected", picked.source);
+        assertEquals("Make it short", picked.instruction);
+    }
+
+    @Test
+    public void parseRamblerPromptsJsonSkipsMalformedEntries() {
+        List<PromptConfigStore.RamblerPrompt> list = PromptConfigStore.parseRamblerPromptsJson(
+                "[{\"id\":\"a\",\"label\":\"UK\",\"instruction\":\"Use British spelling\"},{}]");
+        assertEquals(1, list.size());
+        assertNotNull(list.get(0));
+        assertEquals("UK", list.get(0).label);
+    }
+
+    @Test
+    public void autoSendConfigAndDispatchRespectEditorActionsAndEnterFallback() {
+        var ctx = RuntimeEnvironment.getApplication();
+        assertEquals(PromptConfigStore.AUTO_SEND_OFF, PromptConfigStore.readAutoSendMode(ctx));
+        assertTrue(PromptConfigStore.writeAutoSendMode(ctx, PromptConfigStore.AUTO_SEND_SMART));
+        assertEquals(PromptConfigStore.AUTO_SEND_SMART, PromptConfigStore.readAutoSendMode(ctx));
+
+        List<Integer> editorActions = new ArrayList<>();
+        List<Integer> keyEvents = new ArrayList<>();
+        EditText editText = new EditText(ctx);
+        BaseInputConnection ic = new BaseInputConnection(editText, true) {
+            @Override
+            public Editable getEditable() {
+                return editText.getText();
+            }
+
+            @Override
+            public boolean performEditorAction(int editorAction) {
+                editorActions.add(editorAction);
+                return editorAction == EditorInfo.IME_ACTION_SEND;
+            }
+
+            @Override
+            public boolean sendKeyEvent(KeyEvent event) {
+                keyEvents.add(event.getKeyCode());
+                return true;
+            }
+        };
+
+        EditorInfo sendInfo = new EditorInfo();
+        sendInfo.imeOptions = EditorInfo.IME_ACTION_SEND;
+        assertTrue(AiRewriteSessionManager.performAutoSendOnConnection(
+                ic, sendInfo, PromptConfigStore.AUTO_SEND_SMART));
+        assertEquals(List.of(EditorInfo.IME_ACTION_SEND), editorActions);
+        assertTrue(keyEvents.isEmpty());
+
+        editorActions.clear();
+        EditorInfo noEnterInfo = new EditorInfo();
+        noEnterInfo.imeOptions = EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_ENTER_ACTION;
+        assertFalse(AiRewriteSessionManager.performAutoSendOnConnection(
+                ic, noEnterInfo, PromptConfigStore.AUTO_SEND_IME_ACTION));
+        assertTrue(AiRewriteSessionManager.performAutoSendOnConnection(
+                ic, noEnterInfo, PromptConfigStore.AUTO_SEND_SMART));
+        assertEquals(List.of(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_ENTER), keyEvents);
+    }
+
+    @Test
+    public void captureAndApplyRewriteReplacesFullTextWhileRequestIsActive() {
+        var ctx = RuntimeEnvironment.getApplication();
+        EditText editText = new EditText(ctx);
+        editText.setText("idk if i can make this possible");
+        editText.setSelection(editText.getText().length());
+
+        EditorInfo editorInfo = new EditorInfo();
+        editorInfo.inputType = android.text.InputType.TYPE_CLASS_TEXT;
+        BaseInputConnection ic = new BaseInputConnection(editText, true) {
+            @Override
+            public Editable getEditable() {
+                return editText.getText();
+            }
+        };
+
+        InputMethodService fakeIms = new InputMethodService() {
+            @Override
+            public InputConnection getCurrentInputConnection() {
+                return ic;
+            }
+
+            @Override
+            public EditorInfo getCurrentInputEditorInfo() {
+                return editorInfo;
+            }
+        };
+
+        AiRewriteSessionManager.onStartInputView(fakeIms, editorInfo);
+        AiRewriteSessionManager.CaptureResult capture = AiRewriteSessionManager.captureFullText();
+        assertNotNull(capture.snapshot);
+        assertEquals("idk if i can make this possible", capture.snapshot.fullText);
+
+        // Must stay valid until applyRewriteResult runs, then clearActiveRequest closes it.
+        assertTrue(AiRewriteSessionManager.applyRewriteResult(
+                capture.snapshot, "I am not sure whether I can make this possible."));
+        assertEquals(
+                "I am not sure whether I can make this possible.",
+                editText.getText().toString());
+        AiRewriteSessionManager.clearActiveRequest(capture.snapshot.requestId);
+        assertFalse(AiRewriteSessionManager.isSnapshotStillValid(capture.snapshot));
+    }
+}
