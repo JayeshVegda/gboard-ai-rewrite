@@ -32,7 +32,9 @@ public class PromptRuntimeTest {
                 "Convert to British English");
         assertTrue(prompt.contains("<CURRENT_DRAFT>\nHey, what color is your favorite?\n</CURRENT_DRAFT>"));
         assertTrue(prompt.contains("<INSTRUCTION>Convert to British English</INSTRUCTION>"));
-        assertTrue(prompt.contains("Actively rephrase wording"));
+        assertTrue(prompt.contains("Translate to Spanish"));
+        assertTrue(prompt.contains("Make it a bit longer."));
+        assertTrue(prompt.contains("Obey <INSTRUCTION> completely"));
         assertTrue(prompt.endsWith("<DRAFT>"));
 
         String lightPrompt = PromptBuilder.buildRewritePrompt(

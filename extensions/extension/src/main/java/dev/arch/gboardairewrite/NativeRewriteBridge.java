@@ -72,6 +72,12 @@ public final class NativeRewriteBridge {
                 ? context.getApplicationContext()
                 : context;
         final String style = PromptConfigStore.readRewriteStyle(appContext);
+        final String instrPreview = instruction == null ? "" : instruction.trim();
+        Log.i(TAG, "Executing AI Rewrite: style=" + style
+                + " instrLen=" + instrPreview.length()
+                + " instr=" + (instrPreview.length() > 64
+                        ? instrPreview.substring(0, 64) + "..."
+                        : instrPreview));
         final String formattedPrompt = PromptBuilder.buildRewritePrompt(
                 snapshot.fullText, instruction, style);
 

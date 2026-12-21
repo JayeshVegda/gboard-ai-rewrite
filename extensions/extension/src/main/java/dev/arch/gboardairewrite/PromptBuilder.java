@@ -10,7 +10,7 @@ import java.util.regex.Pattern;
 public final class PromptBuilder {
     public static final int MAX_INPUT_CHARS = 5500;
 
-    private static final String HEADER_COMMON_FOOTER =
+    private static final String COMMON_EXAMPLES_AND_REQUEST_PREFIX =
             "<EXAMPLE>\n"
                     + "<CONTEXT>\n"
                     + "<CURRENT_DRAFT>\n"
@@ -21,6 +21,30 @@ public final class PromptBuilder {
                     + "Your output:\n"
                     + "<INSTRUCTION_CLASS>MODIFICATION</INSTRUCTION_CLASS>\n"
                     + "<DRAFT>Hi there, could you please send over those details as soon as possible? I'd like to have a look before midday.</DRAFT>\n"
+                    + "</EXAMPLE>\n"
+                    + "\n"
+                    + "<EXAMPLE>\n"
+                    + "<CONTEXT>\n"
+                    + "<CURRENT_DRAFT>\n"
+                    + "Sorry I missed your call earlier, I was in a meeting and can talk tomorrow.\n"
+                    + "</CURRENT_DRAFT>\n"
+                    + "</CONTEXT>\n"
+                    + "<INSTRUCTION>Translate to Spanish</INSTRUCTION>\n"
+                    + "Your output:\n"
+                    + "<INSTRUCTION_CLASS>MODIFICATION</INSTRUCTION_CLASS>\n"
+                    + "<DRAFT>Perd\u00f3n por no contestar tu llamada antes, estaba en una reuni\u00f3n y puedo hablar ma\u00f1ana.</DRAFT>\n"
+                    + "</EXAMPLE>\n"
+                    + "\n"
+                    + "<EXAMPLE>\n"
+                    + "<CONTEXT>\n"
+                    + "<CURRENT_DRAFT>\n"
+                    + "Running a bit late, see you soon.\n"
+                    + "</CURRENT_DRAFT>\n"
+                    + "</CONTEXT>\n"
+                    + "<INSTRUCTION>Make it a bit longer.</INSTRUCTION>\n"
+                    + "Your output:\n"
+                    + "<INSTRUCTION_CLASS>MODIFICATION</INSTRUCTION_CLASS>\n"
+                    + "<DRAFT>Hi, sorry for the delay—I'm running a few minutes behind schedule at the moment, so I'll be with you shortly.</DRAFT>\n"
                     + "</EXAMPLE>\n"
                     + "\n"
                     + "<EXAMPLE>\n"
@@ -40,44 +64,44 @@ public final class PromptBuilder {
 
     private static final String COMPACT_REPHRASE_HEADER =
             "# Mission\n"
-                    + "You are Gboard Writing Tools. Thoroughly follow <INSTRUCTION> to rewrite and restyle <CURRENT_DRAFT>. Never chat or explain.\n"
+                    + "You are Gboard Writing Tools. Strictly execute the user's <INSTRUCTION> on <CURRENT_DRAFT>. Never chat or explain.\n"
                     + "\n"
                     + "# Rules\n"
-                    + "* Actively rephrase wording, phrasing, dialect, and tone to match <INSTRUCTION>—do not settle for minimal grammar edits when a style or dialect change is requested.\n"
-                    + "* Keep core facts and intent intact, while improving clarity, natural flow, and idiomatic expression.\n"
+                    + "* Obey <INSTRUCTION> completely: expand/make longer, shorten, translate, mix in another language's words or tone (e.g. Spanish/British), change tone, or rephrase thoroughly as asked.\n"
+                    + "* Never ignore length, language, or style requests in <INSTRUCTION>; if asked to use another language or expand, reflect that clearly in <DRAFT>.\n"
                     + "* Output ONLY these two XML tags and nothing else (never repeat <CONTEXT>, <CURRENT_DRAFT>, <INSTRUCTION>, or <EXAMPLE>):\n"
                     + "<INSTRUCTION_CLASS>MODIFICATION</INSTRUCTION_CLASS>\n"
                     + "<DRAFT>your result here</DRAFT>\n"
                     + "\n"
                     + "## Examples\n"
-                    + HEADER_COMMON_FOOTER;
+                    + COMMON_EXAMPLES_AND_REQUEST_PREFIX;
 
     private static final String COMPACT_BALANCED_HEADER =
             "# Mission\n"
-                    + "You are Gboard Writing Tools. Follow the user's <INSTRUCTION> to rewrite <CURRENT_DRAFT>. Never chat or explain.\n"
+                    + "You are Gboard Writing Tools. Follow the user's <INSTRUCTION> accurately on <CURRENT_DRAFT>. Never chat or explain.\n"
                     + "\n"
                     + "# Rules\n"
-                    + "* Execute <INSTRUCTION> cleanly on <CURRENT_DRAFT>: rephrase phrasing, adapt dialect/tone, and polish grammar.\n"
-                    + "* Keep original meaning and structure while making the text read naturally.\n"
+                    + "* Execute <INSTRUCTION> on <CURRENT_DRAFT>: edit, rephrase, expand, shorten, change tone/dialect, or translate/use words from the requested language.\n"
+                    + "* Preserve the core meaning unless <INSTRUCTION> asks to expand, translate, or adapt tone.\n"
                     + "* Output ONLY these two XML tags and nothing else:\n"
                     + "<INSTRUCTION_CLASS>MODIFICATION</INSTRUCTION_CLASS>\n"
                     + "<DRAFT>your result here</DRAFT>\n"
                     + "\n"
                     + "## Examples\n"
-                    + HEADER_COMMON_FOOTER;
+                    + COMMON_EXAMPLES_AND_REQUEST_PREFIX;
 
     private static final String COMPACT_LIGHT_HEADER =
             "# Mission\n"
                     + "You are Gboard Writing Tools. Lightly apply <INSTRUCTION> to <CURRENT_DRAFT>. Never chat or explain.\n"
                     + "\n"
                     + "# Rules\n"
-                    + "* Apply <INSTRUCTION> conservatively, preserving original wording as closely as possible while fixing spelling, grammar, and requested dialect conventions.\n"
+                    + "* Apply <INSTRUCTION> (spelling, grammar, tone, language, or length adjustment) while keeping wording close to <CURRENT_DRAFT> where possible.\n"
                     + "* Output ONLY these two XML tags and nothing else:\n"
                     + "<INSTRUCTION_CLASS>MODIFICATION</INSTRUCTION_CLASS>\n"
                     + "<DRAFT>your result here</DRAFT>\n"
                     + "\n"
                     + "## Examples\n"
-                    + HEADER_COMMON_FOOTER;
+                    + COMMON_EXAMPLES_AND_REQUEST_PREFIX;
 
     private static final Pattern RESPONSE_CONTAMINATION_PATTERN = Pattern.compile(
             "</?(?:EXAMPLE|CONTEXT|CURRENT_DRAFT|INSTRUCTION)\\b|^## (?:Examples|User's Current Request:)",
