@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-21T14:12:00",
-  "description": "v1.0.6: Route One-Tap AI Rewrite through Gboard's native Rambler Gemini v3 backend (via silent offline Android TextToSpeech -> 16 kHz Opus NewS3Recognizer stream + <custom_instruction> + surroundingText), with cached audio for repeated taps and an Engine toggle back to Writing Tools.",
-  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.6/patches-1.0.6.mpp",
+  "created_at": "2026-12-21T14:25:00",
+  "description": "v1.0.7: Fixed Android TextToSpeech main-looper initialization, added automatic TTS prewarming when keyboard opens, cut spoken command length & boosted speech rate (1.65x), enabled Rambler cursor awareness (abiz), and added live latency/engine telemetry in AI Rewrite Settings.",
+  "download_url": "https://github.com/JayeshVegda/gboard-ai-rewrite/releases/download/v1.0.7/patches-1.0.7.mpp",
   "signature_download_url": "",
-  "version": "1.0.6"
+  "version": "1.0.7"
 }

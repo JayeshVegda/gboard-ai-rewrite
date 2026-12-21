@@ -336,14 +336,14 @@ public class PromptRuntimeTest {
         wav.write(dataBytes);
 
         byte[] out16kMono = RamblerTtsAudioSynthesizer.wavTo16kMonoPcm(wav.toByteArray());
-        // 100 ms core at 16 kHz = 1600 samples + 1920 lead + 3840 trail = ~7360 samples * 2 bytes
-        assertTrue("Expected non-empty resampled PCM, got " + out16kMono.length, out16kMono.length > 14000);
+        // 100 ms core at 16 kHz = 1600 samples + 960 lead + 2240 trail = ~4800 samples * 2 bytes
+        assertTrue("Expected non-empty resampled PCM, got " + out16kMono.length, out16kMono.length > 9000);
         assertEquals(0, out16kMono.length % 2);
         // Leading silence preserves clean VAD lead margin
         assertEquals(0, out16kMono[0]);
         assertEquals(0, out16kMono[1]);
-        // Non-zero speech sample appears around 120 ms offset (1920 * 2 = 3840)
-        int midIdx = 1920 * 2 + 100;
+        // Non-zero speech sample appears around 60 ms offset (960 * 2 = 1920)
+        int midIdx = 960 * 2 + 100;
         int val = (short) ((out16kMono[midIdx] & 0xFF) | ((out16kMono[midIdx + 1] & 0xFF) << 8));
         assertTrue("Expected non-zero speech sample at mid offset, got " + val, Math.abs(val) > 1000);
     }
@@ -364,15 +364,16 @@ public class PromptRuntimeTest {
         assertTrue(prefs.get(1).contains("Translate to Spanish  use warm tone"));
 
         String shortCmd = RamblerTtsAudioSynthesizer.buildSpokenCommand("Make it sound British");
-        assertTrue(shortCmd.contains("Make it sound British"));
-        assertTrue(RamblerS3RewriteClient.looksLikeSpokenEcho(shortCmd, shortCmd));
+        assertEquals("Make it sound British", shortCmd);
+        String nonVerbCmd = RamblerTtsAudioSynthesizer.buildSpokenCommand("British English casual");
+        assertEquals("Rewrite the existing text: British English casual", nonVerbCmd);
+        assertTrue(RamblerS3RewriteClient.looksLikeSpokenEcho(nonVerbCmd, nonVerbCmd));
         assertFalse(RamblerS3RewriteClient.looksLikeSpokenEcho(
-                "I'm rather uncertain whether I can manage that.", shortCmd));
+                "I'm rather uncertain whether I can manage that.", nonVerbCmd));
 
-        String longInstr = "x".repeat(300);
+        String longInstr = "x".repeat(200);
         String longCmd = RamblerTtsAudioSynthesizer.buildSpokenCommand(longInstr);
-        assertTrue(longCmd.length() < 120);
-        assertTrue(longCmd.contains("custom instruction"));
+        assertEquals("Rewrite all existing text using my custom instruction.", longCmd);
     }
 
     private static void writeShortLE(ByteArrayOutputStream out, int v) {

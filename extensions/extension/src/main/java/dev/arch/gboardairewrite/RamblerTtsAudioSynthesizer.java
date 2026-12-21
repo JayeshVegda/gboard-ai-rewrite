@@ -2,6 +2,8 @@ package dev.arch.gboardairewrite;
 
 import android.content.Context;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.util.Log;
@@ -34,15 +36,16 @@ public final class RamblerTtsAudioSynthesizer {
     private static final String CACHE_DIR_NAME = "ai_rewrite_tts";
     private static final int MAX_CACHE_FILES = 24;
     private static final int TARGET_SAMPLE_RATE = 16000;
-    private static final float SPEECH_RATE = 1.15f;
-    private static final long INIT_TIMEOUT_MS = 8000L;
-    private static final long SYNTH_TIMEOUT_MS = 10000L;
-    private static final int MAX_SPOKEN_INSTRUCTION_CHARS = 240;
+    private static final float SPEECH_RATE = 1.65f;
+    private static final long INIT_TIMEOUT_MS = 6000L;
+    private static final long SYNTH_TIMEOUT_MS = 8000L;
+    private static final int MAX_SPOKEN_INSTRUCTION_CHARS = 140;
 
-    // 120 ms lead + 240 ms trail silence at 16 kHz mono 16-bit gives VAD clean boundaries.
-    private static final int LEAD_SILENCE_SAMPLES = 1920;
-    private static final int TRAIL_SILENCE_SAMPLES = 3840;
+    // 60 ms lead + 140 ms trail silence at 16 kHz mono 16-bit keeps VAD fast and clean.
+    private static final int LEAD_SILENCE_SAMPLES = 960;
+    private static final int TRAIL_SILENCE_SAMPLES = 2240;
     private static final int SILENCE_THRESHOLD_ABS = 180;
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
     private static final Object TTS_LOCK = new Object();
     private static TextToSpeech cachedTts;
@@ -55,20 +58,54 @@ public final class RamblerTtsAudioSynthesizer {
     }
 
     /**
-     * Builds the concise voice-edit command spoken to Rambler S3. The full custom instruction is also
-     * placed inside {@code userPreferences} ({@code <custom_instruction>}), so even long prompts
-     * remain fast to synthesize while unambiguous as an edit command rather than raw dictation.
+     * Builds a short, natural voice-edit command spoken to Rambler S3 so ASR+LLM runs quickly.
+     * The full custom instruction is always also passed in {@code <custom_instruction>}.
      */
     public static String buildSpokenCommand(String instruction) {
         String clean = instruction == null ? "" : instruction.replaceAll("\\s+", " ").trim();
         if (clean.isEmpty()) {
-            return "Rewrite all of the existing text in the input field to fix grammar and improve clarity.";
+            return "Rewrite this cleanly.";
         }
         if (clean.length() > MAX_SPOKEN_INSTRUCTION_CHARS) {
-            return "Please rewrite all of the existing text in the input field according to my custom instruction.";
+            return "Rewrite all existing text using my custom instruction.";
         }
-        return "Please rewrite all of the existing text in the input field according to this instruction: "
-                + clean;
+        String lower = clean.toLowerCase(Locale.US);
+        boolean startsWithVerb = lower.startsWith("rephrase")
+                || lower.startsWith("rewrite")
+                || lower.startsWith("translate")
+                || lower.startsWith("make ")
+                || lower.startsWith("fix ")
+                || lower.startsWith("polish")
+                || lower.startsWith("convert")
+                || lower.startsWith("improve")
+                || lower.startsWith("shorten")
+                || lower.startsWith("expand")
+                || lower.startsWith("sound ")
+                || lower.startsWith("change ")
+                || lower.startsWith("turn ");
+        if (startsWithVerb) {
+            boolean mentionsTarget = lower.contains("this")
+                    || lower.contains("text")
+                    || lower.contains(" it")
+                    || lower.contains("message");
+            return mentionsTarget ? clean : clean + " the existing text.";
+        }
+        return "Rewrite the existing text: " + clean;
+    }
+
+    /**
+     * Quietly warms the on-disk PCM cache when the keyboard opens or a user picks a prompt.
+     */
+    public static void prewarmActivePromptAsync(Context context) {
+        if (context == null) {
+            return;
+        }
+        if (!PromptConfigStore.BACKEND_RAMBLER_TTS.equals(
+                PromptConfigStore.readRewriteBackend(context))) {
+            return;
+        }
+        PromptConfigStore.ActivePrompt active = PromptConfigStore.resolveActivePrompt(context);
+        prewarmAsync(context, active.instruction);
     }
 
     /**
@@ -112,7 +149,7 @@ public final class RamblerTtsAudioSynthesizer {
             throw new IOException("Failed creating TTS cache directory");
         }
 
-        String key = sha256Hex("v1|" + SPEECH_RATE + "|" + phrase);
+        String key = sha256Hex("v2|" + SPEECH_RATE + "|" + phrase);
         File pcmFile = new File(cacheDir, key + ".pcm");
         byte[] cached = readExistingPcm(pcmFile);
         if (cached != null && cached.length >= 6400) {
@@ -301,21 +338,8 @@ public final class RamblerTtsAudioSynthesizer {
                 final Context appContext = context.getApplicationContext() != null
                         ? context.getApplicationContext()
                         : context;
-                TextToSpeech engine = new TextToSpeech(appContext, status -> {
-                    boolean ok = (status == TextToSpeech.SUCCESS);
-                    ttsReady = ok;
-                    if (ok) {
-                        synchronized (TTS_LOCK) {
-                            if (cachedTts != null) {
-                                configureTts(cachedTts);
-                            }
-                        }
-                    }
-                    if (resolved.compareAndSet(false, true)) {
-                        pending.complete(ok);
-                    }
-                });
-                engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                final TextToSpeech[] holder = new TextToSpeech[1];
+                final UtteranceProgressListener utteranceListener = new UtteranceProgressListener() {
                     @Override
                     public void onStart(String utteranceId) {
                     }
@@ -340,8 +364,46 @@ public final class RamblerTtsAudioSynthesizer {
                             f.completeExceptionally(new IOException("TTS error " + errorCode));
                         }
                     }
-                });
-                cachedTts = engine;
+                };
+
+                final CompletableFuture<TextToSpeech> createdFuture = new CompletableFuture<>();
+                Runnable createTask = () -> {
+                    try {
+                        TextToSpeech engine = new TextToSpeech(appContext, status -> {
+                            boolean ok = (status == TextToSpeech.SUCCESS);
+                            ttsReady = ok;
+                            if (ok) {
+                                synchronized (TTS_LOCK) {
+                                    if (cachedTts != null) {
+                                        configureTts(cachedTts);
+                                    }
+                                }
+                            }
+                            if (resolved.compareAndSet(false, true)) {
+                                pending.complete(ok);
+                            }
+                        });
+                        engine.setOnUtteranceProgressListener(utteranceListener);
+                        holder[0] = engine;
+                        createdFuture.complete(engine);
+                    } catch (Throwable err) {
+                        if (resolved.compareAndSet(false, true)) {
+                            pending.complete(false);
+                        }
+                        createdFuture.completeExceptionally(err);
+                    }
+                };
+
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    createTask.run();
+                } else {
+                    MAIN_HANDLER.post(createTask);
+                }
+                try {
+                    cachedTts = createdFuture.get(INIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                } catch (Exception err) {
+                    throw new IOException("Failed creating TextToSpeech on main looper", err);
+                }
             }
             initFuture = ttsInitFuture;
         }

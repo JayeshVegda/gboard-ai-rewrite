@@ -3,6 +3,7 @@ package dev.arch.gboardairewrite;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.inputmethod.EditorInfo;
 
@@ -43,6 +44,19 @@ public final class NativeRewriteBridge {
     private static final AtomicReference<Future<?>> IN_FLIGHT_FUTURE = new AtomicReference<>(null);
     private static volatile Handles cachedHandles;
     private static volatile Object cachedGrpcClient;
+    private static volatile String lastRunSummary = "No rewrites run in this session yet";
+
+    public static void recordRunStatus(String engineLabel, long elapsedMs, String note) {
+        String label = engineLabel == null ? "Unknown" : engineLabel;
+        String detail = note == null ? "" : note.trim();
+        lastRunSummary = elapsedMs > 0
+                ? label + " (" + elapsedMs + " ms)" + (detail.isEmpty() ? "" : " - " + detail)
+                : label + (detail.isEmpty() ? "" : " - " + detail);
+    }
+
+    public static String readLastRunSummary() {
+        return lastRunSummary;
+    }
 
     private NativeRewriteBridge() {
     }
@@ -109,6 +123,7 @@ public final class NativeRewriteBridge {
                 snapshot.fullText, instruction, style);
 
         EXECUTOR.execute(() -> {
+            final long wtStart = SystemClock.elapsedRealtime();
             Future<?> rpcFuture = null;
             try {
                 ClassLoader loader = appContext.getClassLoader();
@@ -173,6 +188,8 @@ public final class NativeRewriteBridge {
                     return;
                 }
 
+                long wtMs = SystemClock.elapsedRealtime() - wtStart;
+                recordRunStatus("Writing Tools", wtMs, "OK");
                 postSuccess(snapshot, callback, rewritten);
             } catch (InterruptedException err) {
                 Thread.currentThread().interrupt();
@@ -181,6 +198,7 @@ public final class NativeRewriteBridge {
                 if (rpcFuture != null) {
                     rpcFuture.cancel(true);
                 }
+                recordRunStatus("Writing Tools", SystemClock.elapsedRealtime() - wtStart, "Timed out");
                 postError(snapshot, callback, "AI Rewrite timed out");
             } catch (Throwable err) {
                 if (rpcFuture != null && rpcFuture.isCancelled()) {
@@ -191,6 +209,8 @@ public final class NativeRewriteBridge {
                 String msg = err.getCause() != null && err.getCause().getMessage() != null
                         ? err.getCause().getMessage()
                         : err.getMessage();
+                recordRunStatus("Writing Tools", SystemClock.elapsedRealtime() - wtStart,
+                        msg != null ? msg : "Error");
                 postError(snapshot, callback,
                         msg != null && !msg.trim().isEmpty()
                                 ? "AI Rewrite failed: " + msg

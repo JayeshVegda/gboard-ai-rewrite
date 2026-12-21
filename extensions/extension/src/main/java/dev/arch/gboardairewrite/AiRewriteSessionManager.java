@@ -92,6 +92,7 @@ public final class AiRewriteSessionManager {
                     serviceRef = new WeakReference<>(ims);
                 }
                 OneTapRewriteButtonController.onInputViewStarted(ims, editorInfo);
+                RamblerTtsAudioSynthesizer.prewarmActivePromptAsync(ims);
             }
         } catch (Throwable err) {
             Log.w(TAG, "onStartInputView failed", err);

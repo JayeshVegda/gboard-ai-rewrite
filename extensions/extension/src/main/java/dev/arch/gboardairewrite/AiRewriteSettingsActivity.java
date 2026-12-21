@@ -278,7 +278,9 @@ public final class AiRewriteSettingsActivity extends Activity {
             default -> "Source: Built-in British English prompt (add a 'British' prompt in Rambler AI Write to sync automatically)";
         };
         TextView srcView = new TextView(this);
-        srcView.setText("Engine: " + PromptConfigStore.backendLabel(backend) + "\n" + sourceDesc);
+        srcView.setText("Engine: " + PromptConfigStore.backendLabel(backend)
+                + "\n" + sourceDesc
+                + "\nLast run: " + NativeRewriteBridge.readLastRunSummary());
         srcView.setTextColor(palette.secondary);
         srcView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         LinearLayout.LayoutParams srcLp = new LinearLayout.LayoutParams(

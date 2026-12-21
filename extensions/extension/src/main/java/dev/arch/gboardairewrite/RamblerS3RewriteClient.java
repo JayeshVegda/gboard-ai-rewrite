@@ -2,6 +2,7 @@ package dev.arch.gboardairewrite;
 
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.inputmethod.EditorInfo;
@@ -131,12 +132,18 @@ public final class RamblerS3RewriteClient {
             String instruction,
             NativeRewriteBridge.RewriteCallback callback,
             Runnable fallbackToWritingTools) {
+        final long t0 = SystemClock.elapsedRealtime();
         final String spokenCommand = RamblerTtsAudioSynthesizer.buildSpokenCommand(instruction);
         final byte[] pcmBytes;
         try {
             pcmBytes = RamblerTtsAudioSynthesizer.synthesize16kMonoPcm(appContext, spokenCommand);
         } catch (Throwable err) {
-            Log.w(TAG, "Offline TTS synthesis failed; falling back to Writing Tools", err);
+            long ttsErrMs = SystemClock.elapsedRealtime() - t0;
+            String errNote = err.getMessage() == null ? err.getClass().getSimpleName() : err.getMessage();
+            Log.w(TAG, "Offline TTS synthesis failed in " + ttsErrMs
+                    + "ms (" + errNote + "); falling back to Writing Tools", err);
+            NativeRewriteBridge.recordRunStatus(
+                    "Writing Tools (TTS fallback)", ttsErrMs, "TTS failed: " + errNote);
             if (!AiRewriteSessionManager.isSnapshotStillValid(snapshot)) {
                 NativeRewriteBridge.postCancelled(callback);
                 return;
@@ -145,10 +152,11 @@ public final class RamblerS3RewriteClient {
                 fallbackToWritingTools.run();
             } else {
                 NativeRewriteBridge.postError(
-                        snapshot, callback, "TTS synthesis failed: " + err.getMessage());
+                        snapshot, callback, "TTS synthesis failed: " + errNote);
             }
             return;
         }
+        final long ttsDoneMs = SystemClock.elapsedRealtime() - t0;
 
         if (!AiRewriteSessionManager.isSnapshotStillValid(snapshot)) {
             NativeRewriteBridge.postCancelled(callback);
@@ -181,7 +189,7 @@ public final class RamblerS3RewriteClient {
                     appPkg,
                     fieldName,
                     pgoVar,
-                    Boolean.FALSE,
+                    Boolean.TRUE,
                     Boolean.FALSE,
                     Boolean.FALSE,
                     Boolean.FALSE,
@@ -196,7 +204,7 @@ public final class RamblerS3RewriteClient {
             Object iomVar = handles.recognitionParamsCtor.newInstance(
                     Boolean.FALSE,
                     pgoVar,
-                    Boolean.FALSE,
+                    Boolean.TRUE,
                     Boolean.TRUE,
                     emptyWyx,
                     skwVar,
@@ -236,11 +244,18 @@ public final class RamblerS3RewriteClient {
                 return;
             }
             if (rewritten == null || rewritten.trim().isEmpty()) {
+                long totalMs = SystemClock.elapsedRealtime() - t0;
+                NativeRewriteBridge.recordRunStatus(
+                        "Rambler Gemini v3", totalMs, "Empty rewrite returned");
                 NativeRewriteBridge.postError(
                         snapshot, callback, "Rambler returned empty rewrite");
                 return;
             }
 
+            long totalMs = SystemClock.elapsedRealtime() - t0;
+            String note = "OK (tts=" + ttsDoneMs + "ms, total=" + totalMs + "ms)";
+            Log.i(TAG, "Rambler S3 rewrite succeeded in " + totalMs + "ms (tts=" + ttsDoneMs + "ms)");
+            NativeRewriteBridge.recordRunStatus("Rambler Gemini v3", totalMs, note);
             NativeRewriteBridge.postSuccess(snapshot, callback, rewritten);
         } catch (CancellationException | InterruptedException err) {
             if (err instanceof InterruptedException) {
@@ -251,6 +266,8 @@ public final class RamblerS3RewriteClient {
             }
             NativeRewriteBridge.postCancelled(callback);
         } catch (TimeoutException err) {
+            long totalMs = SystemClock.elapsedRealtime() - t0;
+            NativeRewriteBridge.recordRunStatus("Rambler Gemini v3", totalMs, "Timed out");
             if (session != null) {
                 session.cancel();
             }
@@ -262,6 +279,8 @@ public final class RamblerS3RewriteClient {
             }
             Log.w(TAG, "Rambler S3 rewrite failed", err);
             String msg = unwrapErrorMessage(err);
+            long totalMs = SystemClock.elapsedRealtime() - t0;
+            NativeRewriteBridge.recordRunStatus("Rambler Gemini v3", totalMs, msg);
             NativeRewriteBridge.postError(snapshot, callback, msg);
         } finally {
             if (session != null) {
@@ -293,10 +312,9 @@ public final class RamblerS3RewriteClient {
         if (clean.isEmpty()) {
             return "";
         }
-        String framed = "Rewrite ALL existing text in the input field according to the user's instruction below. "
-                + "Preserve the full meaning unless asked to expand, shorten, or translate. "
-                + "Output ONLY the rewritten replacement text.\n"
-                + "Instruction: " + clean;
+        String framed = "Apply this editing instruction to the entire existing text in the input box, "
+                + "and output only the rewritten text:\n"
+                + clean;
         return CUSTOM_INSTRUCTION_TEMPLATE.replace("{CUSTOM_INSTRUCTION}", framed);
     }
 
@@ -448,7 +466,8 @@ public final class RamblerS3RewriteClient {
         }
         return c.equals(s)
                 || s.contains(c) && c.length() >= Math.min(24, s.length() / 2)
-                || c.startsWith("please rewrite all of the existing text in the input field");
+                || c.startsWith("rewrite the existing text")
+                || c.startsWith("rewrite all existing text using my custom instruction");
     }
 
     private static String normalizeForEchoCheck(String text) {
