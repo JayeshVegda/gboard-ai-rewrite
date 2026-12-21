@@ -18,38 +18,46 @@ MORPHE_JAR="$TOOLS_DIR/morphe-desktop-2.8.0-all.jar"
 STOCK_APK="${STOCK_APK:-$TOOLS_DIR/Gboard-18.8.3-stock.apkm}"
 KEYSTORE_PATH="${MORPHE_KEYSTORE:-}"
 if [[ -z "$KEYSTORE_PATH" ]]; then
-    for candidate in "$TOOLS_DIR/morphe.bks" "$TOOLS_DIR/morphe.keystore" "$TOOLS_DIR/keystore.bks"; do
+    for candidate in "$TOOLS_DIR/Morphe.p12" "$TOOLS_DIR/morphe.p12" "$TOOLS_DIR/morphe.bks" "$TOOLS_DIR/morphe.keystore" "$TOOLS_DIR/keystore.bks"; do
         if [[ -f "$candidate" ]]; then
             KEYSTORE_PATH="$candidate"
             break
         fi
     done
 fi
-KEYSTORE_PATH="${KEYSTORE_PATH:-$TOOLS_DIR/morphe.bks}"
-KEYSTORE_ALIAS="${MORPHE_KEYSTORE_ALIAS:-Morphe}"
-KEYSTORE_PASS="${MORPHE_KEYSTORE_PASS:-}"
+KEYSTORE_PATH="${KEYSTORE_PATH:-$TOOLS_DIR/Morphe.p12}"
+if [[ "$KEYSTORE_PATH" == *.p12 ]]; then
+    KEYSTORE_ALIAS="${MORPHE_KEYSTORE_ALIAS:-morphe}"
+    KEYSTORE_PASS="${MORPHE_KEYSTORE_PASS:-Morphe}"
+else
+    KEYSTORE_ALIAS="${MORPHE_KEYSTORE_ALIAS:-Morphe}"
+    KEYSTORE_PASS="${MORPHE_KEYSTORE_PASS:-}"
+fi
 OUT_APK="$TOOLS_DIR/Gboard-patched-latest.apk"
 
 FETCH_UPSTREAM=1
 BUILD_LOCAL=0
 INSTALL_ADB=1
+RENAME_PKG=1
 
 for arg in "$@"; do
     case "$arg" in
         --no-fetch) FETCH_UPSTREAM=0 ;;
         --build) BUILD_LOCAL=1 ;;
         --no-install) INSTALL_ADB=0 ;;
+        --no-rename) RENAME_PKG=0 ;;
         -h|--help)
             cat <<'EOF'
 Usage: scripts/update-gboard.sh [options]
   --build       Rebuild our local patches-*.mpp with Gradle before patching
   --no-fetch    Reuse cached Gboard-patches and Rambler .mpp bundles in .local-tools/
   --no-install  Only build .local-tools/Gboard-patched-latest.apk (skip ADB install)
+  --no-rename   Disable GboardWu Package Rename (target com.google.android.inputmethod.latin)
 
 Environment variables:
-  MORPHE_KEYSTORE       Path to exported Morphe keystore (.bks/.jks). Default: .local-tools/morphe.bks
-  MORPHE_KEYSTORE_ALIAS Keystore alias (default: Morphe)
-  MORPHE_KEYSTORE_PASS  Keystore password (default: empty for standard Morphe BKS)
+  MORPHE_KEYSTORE       Path to exported Morphe keystore (.p12/.bks/.jks). Default: .local-tools/Morphe.p12
+  MORPHE_KEYSTORE_ALIAS Keystore alias (default: morphe for .p12, Morphe otherwise)
+  MORPHE_KEYSTORE_PASS  Keystore password (default: Morphe for .p12, empty for BKS)
 EOF
             exit 0
             ;;
@@ -101,8 +109,10 @@ PATCH_ARGS=()
 for mpp in "$TOOLS_DIR"/patches-*.mpp; do
     [[ -f "$mpp" ]] && PATCH_ARGS+=(-p "$mpp")
 done
-# Disable Package Rename on Gboard-patches bundle so it updates com.google.android.inputmethod.latin
-PATCH_ARGS+=(-d "Package Rename" -p "$AI_REWRITE_MPP")
+if [[ "$RENAME_PKG" -eq 0 ]]; then
+    PATCH_ARGS+=(-d "Package Rename")
+fi
+PATCH_ARGS+=(-p "$AI_REWRITE_MPP")
 
 SIGN_ARGS=()
 if [[ -f "$KEYSTORE_PATH" ]]; then
@@ -133,8 +143,12 @@ if [[ "$INSTALL_ADB" -eq 1 ]]; then
                 adb push "$OUT_APK" /sdcard/Download/Gboard-patched-latest.apk
                 exit 1
             }
-            adb shell am force-stop com.google.android.inputmethod.latin || true
-            echo "==> Done! Gboard restarted with updated patches."
+            TARGET_PKG="dev.jason.com.google.android.inputmethod.latin"
+            if [[ "$RENAME_PKG" -eq 0 ]]; then
+                TARGET_PKG="com.google.android.inputmethod.latin"
+            fi
+            adb shell am force-stop "$TARGET_PKG" || true
+            echo "==> Done! $TARGET_PKG updated & restarted."
         else
             echo "==> Skipping adb install -r (export your Morphe keystore to $KEYSTORE_PATH first so signature matches)."
             echo "==> Pushing patched APK to /sdcard/Download/Gboard-patched-latest.apk..."
